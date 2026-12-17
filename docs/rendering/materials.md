@@ -2,11 +2,11 @@
 
 [목차](../README.md) · [렌더링 구조](architecture.md) · [조명](lighting.md) · [메모리 예산](../performance.md)
 
-## 현재 활용하지 못하는 데이터
+## 개선 전 사용하지 않았던 데이터
 
 Sponza 본체 glTF에는 재질 28개, 이미지 72장이 있다. 25개 재질에 Base Color 텍스처가 있고 각각 24개에 Normal과 Metallic-Roughness 텍스처가 있다. 405개 Primitive 모두 `TANGENT`를 제공한다. 새 에셋을 구하기보다 이 정보를 먼저 복원한다.
 
-현재 [씬 자료구조](../../src/scene.hpp)는 정점에 위치·노멀·UV 한 쌍·색상을 담는다. [로더](../../src/scene.cpp)는 Base Color 중심으로 재질을 변환하고, [렌더러](../../src/renderer.cpp)는 모든 텍스처를 sRGB 단일 밉 레벨로 올린다.
+기존에는 Base Color와 UV 한 쌍만 사용했다. [구현 버전](../base-sponza.md)에서는 [씬 자료구조](../../src/scene.hpp)와 [로더](../../src/scene.cpp)가 맵별 UV와 Tangent를 다루며 [렌더러](../../src/renderer.cpp)는 용도별 색공간과 밉 체인을 사용한다.
 
 ## 1. 텍스처 기반부터 정비
 
@@ -34,7 +34,7 @@ Sponza 본체 glTF에는 재질 28개, 이미지 72장이 있다. 25개 재질�
 
 - **석재·바닥·금속 문:** 노멀과 거칠기의 차이가 비스듬한 빛과 반사에서 드러나는지 확인한다.
 - **아이비·사이프러스:** 양면 조명과 얇은 잎의 역광 투과를 비교한다. 커튼은 기본 PBR 이후 직물 광택을 검토한다.
-- **Dirt Decal:** 현재 `BLEND`라서 빠지는 `dirt_decal`을 실제 알파 합성으로 복원한다. 나뭇잎용 `--cutout`을 일괄 적용하지 않는다.
+- **Dirt Decal:** 기존에는 `BLEND`라서 빠지던 `dirt_decal`을 실제 알파 합성으로 복원했다. 나뭇잎용 `--cutout`을 일괄 적용하지 않는다.
 - **유리:** 본체 `glass`는 이름과 달리 원본에서 불투명 재질이다. 투명 유리 근사는 원본 해석이 아닌 프리셋 옵션으로 구분한다.
 
 검증 화면에는 Base Color, 월드 노멀, Roughness, Metallic, Emissive를 각각 표시한다. 조명 효과를 끈 상태에서도 맵과 UV, 채널, 뒷면 방향 오류를 찾을 수 있어야 한다.

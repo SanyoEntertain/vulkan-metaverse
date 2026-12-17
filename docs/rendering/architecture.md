@@ -2,9 +2,11 @@
 
 [목차](../README.md) · [로드맵](../roadmap.md) · [재질](materials.md) · [조명](lighting.md)
 
-## 현재 구조와 변경 이유
+## 개선 전 구조와 변경 이유
 
-[렌더러](../../src/renderer.cpp)는 Vulkan 1.4 Dynamic Rendering과 Synchronization2를 사용한다. 현재는 스왑체인에 직접 그리며 깊이는 attachment 전용이고 종료 시 `DONT_CARE`로 버린다. [프레임 입력](../../shaders/scene.vert)은 `viewProjection` 하나다.
+> 이 문서는 설계안이다. [구현 결과](../base-sponza.md)에는 선행 깊이 패스 대신 두 HDR 타깃을 사용하는 실제 실행 순서를 기록했다.
+
+[렌더러](../../src/renderer.cpp)는 Vulkan 1.4 Dynamic Rendering과 Synchronization2를 사용한다. 개선 전에는 스왑체인에 직접 그렸고 깊이는 attachment 전용으로 종료 시 `DONT_CARE`로 버렸다. 현재 [프레임 입력](../../shaders/frame.glsl)은 카메라·조명·후처리 정보를 포함한다.
 
 이 구조에서는 후속 패스가 불투명 씬의 색과 깊이를 읽을 수 없다. 우선 기존 Forward 경로를 유지하고, 중간 렌더 타깃을 추가한다. 다수 광원이 필요해질 때 [Clustered Forward](../effects/candles.md)로 확장한다. 물과 볼륨을 위해 별도 합성 경로가 필요한 만큼 지금 전부 Deferred로 전환하지 않는다.
 

@@ -2,7 +2,7 @@
 
 [목차](README.md) · [로드맵](roadmap.md) · [성능 패널](performance.md)
 
-[Dear ImGui](https://github.com/ocornut/imgui)의 SDL3·Vulkan 백엔드를 후보로 한다. 오른쪽 접이식 패널에 구현된 기능부터 추가한다. UI는 [톤 매핑 이후](rendering/architecture.md)에 표시한다.
+[Dear ImGui](https://github.com/ocornut/imgui)의 SDL3·Vulkan 백엔드를 사용한다. 현재 [기본 씬 패널](../src/ui.cpp)은 카메라·조명·렌더링·애드온·성능만 제공한다. 아래 Effects 영역은 **두 번째 목표의 설계안**이다. 오른쪽 접이식 패널에 구현된 기능부터 추가한다. UI는 [톤 매핑 이후](rendering/architecture.md)에 표시한다.
 
 ## 초기 화면 예시
 
