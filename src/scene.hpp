@@ -13,6 +13,8 @@ struct Vertex {
     Vec3 normal;
     Vec2 uv;
     Vec4 color{1, 1, 1, 1};
+    Vec4 tangent{};
+    Vec2 normalUV, metalUV, emissiveUV, occlusionUV;
 };
 
 struct Texture {
@@ -21,6 +23,9 @@ struct Texture {
     std::vector<uint8_t> rgba;
     Wrap wrapU{Wrap::repeat}, wrapV{Wrap::repeat};
     bool linearMin{true}, linearMag{true};
+    enum class Role { color, normal, data } role{Role::color};
+    bool useMips{true}, linearMips{true};
+    std::vector<std::vector<uint8_t>> mips; // Additional levels, excluding rgba.
 };
 
 struct Material {
@@ -28,19 +33,24 @@ struct Material {
     uint32_t texture{}; // Slot zero is an opaque white fallback.
     float alphaCutoff{-1}; // Negative for opaque materials.
     bool doubleSided{};
-    bool unlit{};
+    bool unlit{}, blend{}, foliage{}, fabric{};
+    uint32_t normal{}, metalRough{}, emissive{}, occlusion{};
+    Vec3 emission{};
+    float metallic{1}, roughness{1}, normalScale{1}, occlusionStrength{1};
 };
 
 struct Primitive {
     uint32_t firstIndex{}, indexCount{};
     int32_t vertexOffset{};
     Material material;
+    Bounds bounds;
 };
 
 struct Draw {
     Mat4 world;
     uint32_t primitive{};
     bool mirrored{};
+    uint32_t layer{};
 };
 
 struct SceneCamera {
@@ -56,6 +66,8 @@ struct Scene {
     std::vector<Primitive> primitives;
     std::vector<Draw> draws;
     std::vector<SceneCamera> cameras;
+    std::vector<std::string> layerNames;
+    std::vector<Vec3> lampAnchors; // Optional named markers from the base scene, not authored intensities.
     Bounds bounds;
 };
 
@@ -65,5 +77,6 @@ struct SceneLayer {
     bool cutout{}; // Treat BLEND primitives in this asset as an alpha mask.
 };
 
-Scene loadScene(const std::filesystem::path& path, bool cutout = false);
-Scene loadComposition(const std::filesystem::path& base, std::span<const SceneLayer> addons);
+void prepareTexture(Texture& texture, uint32_t maxSize, float cutoff = -1);
+Scene loadScene(const std::filesystem::path& path, bool cutout = false, uint32_t maxSize = 2048);
+Scene loadComposition(const std::filesystem::path& base, std::span<const SceneLayer> addons, uint32_t maxSize = 2048);

@@ -1,6 +1,9 @@
 #include "camera.hpp"
 #include "renderer.hpp"
 #include "scene.hpp"
+#include "ui.hpp"
+#include <imgui.h>
+#include <imgui_impl_sdl3.h>
 
 #include <SDL3/SDL.h>
 
@@ -8,7 +11,6 @@
 #include <chrono>
 #include <iostream>
 #include <memory>
-#include <optional>
 #include <stdexcept>
 #include <string_view>
 #include <utility>
@@ -22,8 +24,12 @@ constexpr std::string_view usage =
     "  --camera NAME          Start at a perspective camera in the base scene.\n"
     "  --speed UNITS          Set normal camera speed in world units per second.\n"
     "  --frames N             Exit after N presented frames.\n"
-    "  --benchmark          Run a repeatable camera sweep (default: 180 frames).\n"
-    "  --capture FILE.bmp   Save the last frame (default: one frame).\n"
+    "  --sponza-lamps         Use the base scene's named Sponza lamp markers.\n"
+    "  --texture-size N       Maximum texture dimension (default: 2048).\n"
+    "  --preset NAME          Daylight, Sunset or Night. F1 panel; F3 stats.\n"
+    "  --size WIDTHxHEIGHT    Requested window size (default: 1280x720).\n"
+    "  --benchmark            Run a repeatable camera sweep (default: 180 frames).\n"
+    "  --capture FILE.bmp     Save the last frame (default: one frame).\n"
     "Click to capture the mouse; Escape to release. Move with WASD,\n"
     "E/Q to rise/descend, Shift to boost, R to reset the view.\n";
 
@@ -33,7 +39,9 @@ struct Options {
     std::string_view camera;
     float speed{};
     uint64_t frameLimit{};
-    bool benchmark{}, help{};
+    bool benchmark{}, sponzaLamps{}, help{};
+    uint32_t maxSize{2048};
+    int preset{}, width{1280}, height{720};
     std::string capture;
 };
 
@@ -58,8 +66,27 @@ Options parseArgs(int argc, char** argv) {
         if (flags && (arg == "--help" || arg == "-h")) { options.help = true; return options; }
         if (flags && arg == "--") { flags = false; continue; }
         if (flags && arg == "--benchmark") options.benchmark = true;
+        else if (flags && arg == "--sponza-lamps") options.sponzaLamps = true;
         else if (flags && arg == "--capture") options.capture = take();
-        else if (flags && arg == "--frames") {
+        else if (flags && arg == "--size") {
+            const auto size = take();
+            const auto end = size.data()+size.size();
+            const auto w = std::from_chars(size.data(),end,options.width);
+            if (w.ec != std::errc{} || w.ptr == end || *w.ptr != 'x') throw std::runtime_error("Expected WIDTHxHEIGHT");
+            const auto h = std::from_chars(w.ptr+1,end,options.height);
+            if (h.ec != std::errc{} || h.ptr != end || options.width <= 0 || options.height <= 0)
+                throw std::runtime_error("Expected positive WIDTHxHEIGHT");
+        } else if (flags && arg == "--preset") {
+            const auto name = take();
+            auto it = std::ranges::find(presetNames, name);
+            if (it == std::end(presetNames)) throw std::runtime_error("Expected Daylight, Sunset or Night");
+            options.preset = int(it - presetNames);
+        } else if (flags && arg == "--texture-size") {
+            const auto n = take();
+            const auto [end, error] = std::from_chars(n.data(), n.data()+n.size(), options.maxSize);
+            if (error != std::errc{} || end != n.data()+n.size() || !options.maxSize || options.maxSize > 16384)
+                throw std::runtime_error("Expected texture size in [1, 16384]");
+        } else if (flags && arg == "--frames") {
             const auto count = take();
             const auto [end, error] = std::from_chars(count.data(), count.data() + count.size(), options.frameLimit);
             if (error != std::errc{} || end != count.data() + count.size() || options.frameLimit == 0)
@@ -105,9 +132,15 @@ void captureMouse(SDL_Window* window, bool enabled) {
 }
 
 void run(const Options& options) {
-    auto scene = loadComposition(options.path, options.addons);
+    auto scene = loadComposition(options.path, options.addons, options.maxSize);
     const Bounds bounds = scene.bounds;
-    std::optional<SceneCamera> startCamera;
+    Panel panel;
+    panel.open = !options.benchmark && options.capture.empty();
+    RenderSettings settings;
+    settings.preset = options.preset;
+    settings.light = presets[options.preset];
+    settings.visible.resize(scene.layerNames.size(), 1);
+    if (options.sponzaLamps) settings.lamps = std::move(scene.lampAnchors);
     if (!options.camera.empty()) {
         const auto it = std::ranges::find(scene.cameras, options.camera, &SceneCamera::name);
         if (it == scene.cameras.end()) {
@@ -116,7 +149,7 @@ void run(const Options& options) {
             throw std::runtime_error("No perspective camera named " + std::string(options.camera) +
                                      (available.empty() ? " (none in base scene)" : "; available:" + available));
         }
-        startCamera = *it;
+        panel.camera = int(it - scene.cameras.begin());
     }
     std::cout << "Loaded " << options.path;
     if (!options.addons.empty()) std::cout << " with " << options.addons.size() << " add-on instances";
@@ -126,10 +159,13 @@ void run(const Options& options) {
     const Sdl sdl;
     const auto title = "glTF Viewer - " + options.path.filename().string();
     const std::unique_ptr<SDL_Window, decltype(&SDL_DestroyWindow)> window(
-        SDL_CreateWindow(title.c_str(), 1280, 720, SDL_WINDOW_VULKAN | (options.benchmark ? 0 : SDL_WINDOW_RESIZABLE) | SDL_WINDOW_HIGH_PIXEL_DENSITY),
+        SDL_CreateWindow(title.c_str(), options.width, options.height,
+                         SDL_WINDOW_VULKAN | (options.benchmark ? 0 : SDL_WINDOW_RESIZABLE) | SDL_WINDOW_HIGH_PIXEL_DENSITY),
         SDL_DestroyWindow);
     if (!window) throw std::runtime_error(std::string("Create SDL window: ") + SDL_GetError());
     const SDL_WindowID id = SDL_GetWindowID(window.get());
+    const auto layers = std::move(scene.layerNames);
+    const auto cameras = std::move(scene.cameras);
     Renderer renderer(window.get(), std::move(scene));
     Camera camera;
     camera.speed = options.speed;
@@ -137,11 +173,12 @@ void run(const Options& options) {
     uint64_t frames{};
     using Clock = std::chrono::steady_clock;
     auto last = Clock::now();
-    std::vector<double> times;
+    std::vector<double> times, gpuTimes;
     auto previous = last;
     for (;;) {
         SDL_Event event;
         while (SDL_PollEvent(&event)) {
+            ImGui_ImplSDL3_ProcessEvent(&event);
             switch (event.type) {
             case SDL_EVENT_QUIT: return;
             case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
@@ -156,16 +193,23 @@ void run(const Options& options) {
                 if (event.window.windowID == id) captureMouse(window.get(), false);
                 break;
             case SDL_EVENT_MOUSE_BUTTON_DOWN:
-                if (event.button.windowID == id && event.button.button == SDL_BUTTON_LEFT) captureMouse(window.get(), true);
+                if (!options.benchmark && event.button.windowID == id && event.button.button == SDL_BUTTON_LEFT &&
+                    !ImGui::GetIO().WantCaptureMouse)
+                    captureMouse(window.get(), true);
                 break;
             case SDL_EVENT_MOUSE_MOTION:
                 if (event.motion.windowID == id && SDL_GetWindowRelativeMouseMode(window.get()))
                     camera.look(event.motion.xrel, event.motion.yrel);
                 break;
             case SDL_EVENT_KEY_DOWN:
-                if (event.key.windowID == id && !event.key.repeat) {
+                if (!options.benchmark && event.key.windowID == id && !event.key.repeat) {
                     if (event.key.scancode == SDL_SCANCODE_ESCAPE) captureMouse(window.get(), false);
-                    if (event.key.scancode == SDL_SCANCODE_R) reframe = true;
+                    if (event.key.scancode == SDL_SCANCODE_F1) {
+                        panel.open = !panel.open;
+                        if (panel.open) captureMouse(window.get(), false);
+                    }
+                    if (event.key.scancode == SDL_SCANCODE_F3) panel.performance = !panel.performance;
+                    if (event.key.scancode == SDL_SCANCODE_R && !ImGui::GetIO().WantCaptureKeyboard) reframe = true;
                 }
                 break;
             default: break;
@@ -175,12 +219,13 @@ void run(const Options& options) {
         const float seconds = std::min(0.05f, std::chrono::duration<float>(now - last).count());
         last = now;
         if (!renderer.prepare()) { SDL_Delay(16); continue; }
+        panel.render(settings, renderer.stats(), layers, cameras, reframe);
         if (reframe) {
-            if (startCamera) camera.startAt(bounds, *startCamera);
+            if (panel.camera >= 0) camera.startAt(bounds, cameras[panel.camera]);
             else camera.frame(bounds, renderer.aspect());
             reframe = false;
         }
-        if (SDL_GetWindowRelativeMouseMode(window.get())) {
+        if (SDL_GetWindowRelativeMouseMode(window.get()) && !ImGui::GetIO().WantCaptureKeyboard) {
             const bool* keys = SDL_GetKeyboardState(nullptr);
             auto axis = [](bool pos, bool neg) { return float(pos) - float(neg); };
             camera.move(axis(keys[SDL_SCANCODE_W], keys[SDL_SCANCODE_S]), axis(keys[SDL_SCANCODE_D], keys[SDL_SCANCODE_A]),
@@ -195,17 +240,25 @@ void run(const Options& options) {
         }
         const bool finalFrame = frames + 1 == options.frameLimit;
         const char* capture = finalFrame && !options.capture.empty() ? options.capture.c_str() : nullptr;
-        if (!renderer.draw(view.viewProjection(renderer.aspect()), capture)) continue;
+        if (!renderer.draw(view, settings, capture)) continue;
         ++frames;
         if (options.benchmark) {
             const auto presented = Clock::now();
             if (frames > 15 && !finalFrame)
                 times.push_back(std::chrono::duration<double, std::milli>(presented - previous).count());
+            // The query read by draw() belongs to the preceding frame.
+            if (frames > 16 && renderer.stats().gpuMs > 0) gpuTimes.push_back(renderer.stats().gpuMs);
             previous = presented;
             if (finalFrame && !times.empty()) {
                 std::ranges::sort(times);
                 std::cout << "Benchmark: " << times.size() << " frames, median " << times[times.size()/2]
-                          << " ms, p99 " << times[times.size()*99/100] << " ms\n";
+                          << " ms, p99 " << times[times.size()*99/100] << " ms";
+                if (!gpuTimes.empty()) {
+                    std::ranges::sort(gpuTimes);
+                    std::cout << "; GPU median " << gpuTimes[gpuTimes.size()/2] << " ms, p99 "
+                              << gpuTimes[gpuTimes.size()*99/100] << " ms";
+                }
+                std::cout << "; " << renderer.stats().draws << " draws, " << renderer.stats().triangles << " triangles\n";
             }
         }
         if (finalFrame) return;

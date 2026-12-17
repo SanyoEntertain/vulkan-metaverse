@@ -1,6 +1,6 @@
 #pragma once
 
-#include "scene.hpp"
+#include "render_settings.hpp"
 
 #include <memory>
 
@@ -16,7 +16,8 @@ public:
     void resize();
     bool prepare(); // True when a drawable swapchain is ready.
     float aspect() const;
-    bool draw(const Mat4& viewProjection, const char* capture);
+    const Stats& stats() const;
+    bool draw(const Camera& camera, const RenderSettings& settings, const char* capture);
 
 private:
     struct Impl;

@@ -17,4 +17,4 @@ exec "$viewer" "$assets/main_sponza/NewSponza_Main_glTF_003.gltf" \
     --addon "$assets/pkg_b_ivy/NewSponza_IvyGrowth_glTF.gltf" \
     --addon-at -4.2 0.02 -0.04 "$tree" --cutout \
     --addon-at 4.2 0.02 -0.04 "$tree" --cutout \
-    --camera PhysCamera001 --speed 3 "$@"
+    --camera PhysCamera001 --speed 3 --sponza-lamps "$@"

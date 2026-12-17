@@ -1,4 +1,4 @@
-#include "camera.hpp"
+#include "render_settings.hpp"
 #include "scene.hpp"
 
 #include <iostream>
@@ -49,13 +49,9 @@ void testScene(const std::filesystem::path& fixtures) {
 void testComposition(const std::filesystem::path& fixtures) {
     const auto base = fixtures / "sparse-scene.gltf";
     const auto addon = fixtures / "cutout-addon.gltf";
-    bool skippedBlend{};
-    try {
-        (void)loadScene(addon);
-    } catch (const std::runtime_error& error) {
-        skippedBlend = std::string_view(error.what()).find("no supported mesh primitives") != std::string_view::npos;
-    }
-    expect(skippedBlend, "BLEND is not implicitly converted");
+    const auto blended = loadScene(addon);
+    expect(blended.primitives.at(0).material.blend && blended.primitives.at(0).material.alphaCutoff < 0,
+           "Native BLEND should stay translucent unless cutout was requested");
     const SceneLayer layers[] = {{addon, {0, -2, -1}, true}, {addon, {20, 2, 2}, true}, {base, {30, 0, 0}}};
     const auto scene = loadComposition(base, layers);
     expect(scene.draws.size() == 8 && scene.primitives.size() == 3 && scene.vertices.size() == 10 &&
@@ -71,6 +67,48 @@ void testComposition(const std::filesystem::path& fixtures) {
            near(transformPoint(scene.draws[5].world, {}), {41, 3, 3}), "Apply distinct world-space translations");
     expect(near(scene.bounds.low, {0, -2, -1}) && near(scene.bounds.high, {42, 7, 5}), "Composed bounds include translated layers");
     expect(scene.cameras.size() == 1 && scene.cameras[0].name == "Interior", "Only the base scene supplies startup cameras");
+    expect(scene.layerNames.size() == 4 && scene.draws[3].layer == 1 && scene.draws[4].layer == 2,
+           "Repeated layers share geometry but have independent visibility");
+}
+
+void testPbr(const std::filesystem::path& fixtures) {
+    const auto path = fixtures / "pbr.gltf";
+    const auto scene = loadScene(path);
+    expect(scene.lampAnchors.size() == 1 && near(scene.lampAnchors[0], {2,4,4}), "Lamp marker uses the parent transform");
+    const auto& m = scene.primitives.at(0).material;
+    expect(near(m.metallic,.15f) && near(m.roughness,.35f) && near(m.normalScale,.7f) &&
+           near(m.occlusionStrength,.4f) && near(m.emission,{.25f,.5f,1}), "Read glTF PBR factors");
+    expect(scene.textures.size() == 4 && m.texture == m.emissive && m.metalRough == m.occlusion &&
+           scene.textures.at(m.normal).role == Texture::Role::normal &&
+           scene.textures.at(m.metalRough).role == Texture::Role::data, "Deduplicate maps only within compatible roles");
+    const auto& v = scene.vertices.at(1);
+    expect(near(v.tangent.w,-1) && near(v.uv.x,1) && near(v.metalUV.x,1.5f), "Preserve tangent sign and per-map UV transforms");
+    const SceneLayer layers[] = {{path, {3, 0, 0}}};
+    const auto combined = loadComposition(fixtures / "sparse-scene.gltf", layers);
+    const auto& copy = combined.primitives.at(2).material;
+    expect(copy.texture == m.texture+1 && copy.normal == m.normal+1 && copy.metalRough == m.metalRough+1 &&
+           copy.emissive == m.emissive+1 && copy.occlusion == m.occlusion+1, "Rebase every material texture in add-ons");
+}
+
+void testRendering() {
+    Texture t{2,1,{0,0,0,0,255,255,255,255}};
+    prepareTexture(t, 2);
+    expect(t.mips.size() == 1 && t.mips[0][0] == 188 && t.mips[0][3] == 128, "Linear-light mip with linear alpha");
+    t.role = Texture::Role::data;
+    prepareTexture(t, 1);
+    expect(t.width == 1 && t.mips.empty() && t.rgba[0] == 128, "Data maps are not sRGB");
+    Texture n{3,1,{255,128,128,255,128,255,128,255,128,128,255,255}};
+    n.role = Texture::Role::normal;
+    prepareTexture(n, 1);
+    expect(n.rgba[2] > 195 && n.rgba[0] == n.rgba[2], "Re-normalize non-power-of-two normal mip");
+    Bounds b{{-1,-1,-1},{1,1,1}};
+    auto m = Mat4::identity();
+    expect(inFrustum(m,b), "Bounds intersect frustum");
+    m.at(2,3) = -1.1f;
+    expect(!inFrustum(m,b), "Vulkan near plane rejects negative depth");
+    m.at(2,3) = 2.1f;
+    expect(!inFrustum(m,b), "Reject beyond far plane");
+    expect(inFrustum(sunMatrix(b,normalized({1,2,3})), b), "Shadow camera contains scene");
 }
 
 void testCamera() {
@@ -106,6 +144,8 @@ int main(int argc, char** argv) {
         testScene(argv[1]);
         testComposition(argv[1]);
         testCamera();
+        testPbr(argv[1]);
+        testRendering();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

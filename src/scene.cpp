@@ -4,6 +4,9 @@
 #include <stb_image.h>
 
 #include <algorithm>
+#include <atomic>
+#include <future>
+#include <thread>
 #include <climits>
 #include <cstdlib>
 #include <iostream>
@@ -156,7 +159,8 @@ struct Loader {
     const std::filesystem::path folder;
     const bool cutout;
     Scene scene;
-    std::unordered_map<const cgltf_texture*, uint32_t> textures;
+    using TextureKey = std::tuple<const cgltf_texture*, Texture::Role, float>;
+    std::map<TextureKey, uint32_t> textures;
     std::unordered_map<const cgltf_mesh*, std::vector<LoadedPrimitive>> meshes;
     std::set<std::string_view> warnings;
 
@@ -164,12 +168,13 @@ struct Loader {
         if (warnings.insert(message).second) std::cerr << "Warning: " << message << '\n';
     }
 
-    uint32_t getTexture(const cgltf_texture& source) {
-        if (const auto found = textures.find(&source); found != textures.end()) return found->second;
+    void decode(const TextureKey& key, Texture& texture, uint32_t maxSize) const {
+        const auto& [sourcePtr, role, cutoff] = key;
+        const auto& source = *sourcePtr;
         if (!source.image) throw std::runtime_error("Texture has no PNG/JPEG source (compressed textures are unsupported)");
-        Texture texture;
+        texture.role = role;
         int width{}, height{};
-        const std::unique_ptr<stbi_uc, decltype(&stbi_image_free)> pixels(
+        std::unique_ptr<stbi_uc, decltype(&stbi_image_free)> pixels(
             loadImage(*source.image, folder, width, height), stbi_image_free);
         if (!pixels) {
             const char* reason = stbi_failure_reason();
@@ -178,7 +183,11 @@ struct Loader {
         texture.width = static_cast<uint32_t>(width);
         texture.height = static_cast<uint32_t>(height);
         texture.rgba.assign(pixels.get(), pixels.get() + size_t(width) * size_t(height) * 4);
+        pixels.reset();
         if (const auto* sampler = source.sampler) {
+            texture.useMips = sampler->min_filter != cgltf_filter_type_nearest && sampler->min_filter != cgltf_filter_type_linear;
+            texture.linearMips = sampler->min_filter != cgltf_filter_type_nearest_mipmap_nearest &&
+                                 sampler->min_filter != cgltf_filter_type_linear_mipmap_nearest;
             texture.wrapU = wrap(sampler->wrap_s);
             texture.wrapV = wrap(sampler->wrap_t);
             texture.linearMag = sampler->mag_filter != cgltf_filter_type_nearest;
@@ -186,11 +195,47 @@ struct Loader {
                                 sampler->min_filter != cgltf_filter_type_nearest_mipmap_nearest &&
                                 sampler->min_filter != cgltf_filter_type_nearest_mipmap_linear;
         }
+        prepareTexture(texture, maxSize, cutoff);
+    }
+
+    void decodeTextures(uint32_t maxSize) {
+        // No scene vectors or cgltf data change while the workers run.
+        std::vector<std::pair<TextureKey, uint32_t>> jobs(textures.begin(), textures.end());
+        std::atomic_size_t next{};
+        std::vector<std::future<void>> workers;
+        const size_t count = std::min<size_t>(jobs.size(), std::clamp(std::thread::hardware_concurrency(), 1u, 6u));
+        for (size_t i = 0; i < count; ++i) workers.push_back(std::async(std::launch::async, [&] {
+            for (;;) {
+                const size_t index = next++;
+                if (index >= jobs.size()) return;
+                const auto& [key, slot] = jobs[index];
+                decode(key, scene.textures[slot], maxSize);
+            }
+        }));
+        for (auto& worker : workers) worker.get();
+    }
+
+    uint32_t bindMap(const cgltf_primitive& src, std::vector<Vertex>& vertices, const cgltf_texture_view& map,
+                     Vec2 Vertex::* field, Texture::Role role, float cutoff = -1) {
+        if (!map.texture) return 0;
+        const auto& t = map.transform;
+        const int set = map.has_transform && t.has_texcoord ? t.texcoord : map.texcoord;
+        const auto* uvs = attribute(src, cgltf_attribute_type_texcoord, set);
+        if (!uvs || uvs->count != vertices.size()) throw std::runtime_error("Missing or invalid texture coordinates");
+        const auto values = unpack(*uvs, cgltf_type_vec2);
+        const float c = std::cos(t.rotation), s = std::sin(t.rotation);
+        for (size_t i = 0; i < vertices.size(); ++i) {
+            Vec2 uv{values[i*2], values[i*2+1]};
+            if (map.has_transform) {
+                const float u = uv.x*t.scale[0], v = uv.y*t.scale[1];
+                uv = {t.offset[0]+c*u-s*v, t.offset[1]+s*u+c*v};
+            }
+            vertices[i].*field = uv;
+        }
         if (scene.textures.size() == UINT32_MAX) throw std::runtime_error("Too many textures");
-        const auto slot = static_cast<uint32_t>(scene.textures.size());
-        scene.textures.push_back(std::move(texture));
-        textures.emplace(&source, slot);
-        return slot;
+        const auto [it, added] = textures.try_emplace(TextureKey{map.texture, role, cutoff}, uint32_t(scene.textures.size()));
+        if (added) scene.textures.emplace_back();
+        return it->second;
     }
 
     std::vector<LoadedPrimitive> loadMesh(const cgltf_mesh& mesh) {
@@ -201,9 +246,7 @@ struct Loader {
             if (src.has_draco_mesh_compression && !attribute(src, cgltf_attribute_type_position)) {
                 warn("Skipping Draco primitives without a fallback"); continue;
             }
-            if (src.material && src.material->alpha_mode == cgltf_alpha_mode_blend && !cutout) {
-                warn("Skipping BLEND primitives; use --cutout for foliage add-ons"); continue;
-            }
+            const std::string_view name = src.material && src.material->name ? src.material->name : "";
             if (src.targets_count) warn("Ignoring morph targets and drawing the base mesh");
 
             const auto* positions = attribute(src, cgltf_attribute_type_position);
@@ -215,6 +258,11 @@ struct Loader {
             if (normals) {
                 const auto values = unpack(*normals, cgltf_type_vec3);
                 for (size_t i = 0; i < vertices.size(); ++i) vertices[i].normal = {values[i*3], values[i*3+1], values[i*3+2]};
+            }
+            if (const auto* tangent = attribute(src, cgltf_attribute_type_tangent)) {
+                const auto values = unpack(*tangent, cgltf_type_vec4);
+                for (size_t i = 0; i < vertices.size(); ++i)
+                    vertices[i].tangent = {values[i*4], values[i*4+1], values[i*4+2], values[i*4+3]};
             }
             if (const auto* colors = attribute(src, cgltf_attribute_type_color)) {
                 const size_t n = colors->type == cgltf_type_vec3 ? 3 : 4;
@@ -230,31 +278,29 @@ struct Loader {
                 if (material->alpha_mode == cgltf_alpha_mode_mask)
                     primitive.material.alphaCutoff = std::max(0.0f, material->alpha_cutoff);
                 else if (material->alpha_mode == cgltf_alpha_mode_blend) {
-                    warn("Rendering BLEND primitives as alpha cutouts (threshold 0.5)");
-                    primitive.material.alphaCutoff = 0.5f;
+                    if (cutout) primitive.material.alphaCutoff = 0.5f;
+                    else primitive.material.blend = true;
                 }
+                auto& m = primitive.material;
+                m.foliage = name == "LeafSpring" || name == "IvyLeaf";
+                m.fabric = name.starts_with("curtain_");
+                const auto* e = material->emissive_factor;
+                m.emission = {e[0], e[1], e[2]};
+                using Role = Texture::Role;
+                m.normal = bindMap(src, vertices, material->normal_texture, &Vertex::normalUV, Role::normal);
+                m.normalScale = material->normal_texture.scale;
+                m.emissive = bindMap(src, vertices, material->emissive_texture, &Vertex::emissiveUV, Role::color);
+                m.occlusion = bindMap(src, vertices, material->occlusion_texture, &Vertex::occlusionUV, Role::data);
+                m.occlusionStrength = material->occlusion_texture.scale;
                 if (material->has_pbr_metallic_roughness) {
                     const auto& pbr = material->pbr_metallic_roughness;
                     const auto* f = pbr.base_color_factor;
                     primitive.material.baseColor = {f[0], f[1], f[2], f[3]};
-                    const auto& texture = pbr.base_color_texture;
-                    if (texture.texture) {
-                        const auto& t = texture.transform;
-                        const int set = texture.has_transform && t.has_texcoord ? t.texcoord : texture.texcoord;
-                        const auto* uvs = attribute(src, cgltf_attribute_type_texcoord, set);
-                        if (!uvs) throw std::runtime_error("Base color texture uses a missing TEXCOORD attribute");
-                        const auto values = unpack(*uvs, cgltf_type_vec2);
-                        const float c = std::cos(t.rotation), s = std::sin(t.rotation);
-                        for (size_t i = 0; i < vertices.size(); ++i) {
-                            Vec2 uv{values[i*2], values[i*2+1]};
-                            if (texture.has_transform) {
-                                const float u = uv.x*t.scale[0], v = uv.y*t.scale[1];
-                                uv = {t.offset[0] + c*u - s*v, t.offset[1] + s*u + c*v};
-                            }
-                            vertices[i].uv = uv;
-                        }
-                        primitive.material.texture = getTexture(*texture.texture);
-                    }
+                    m.metallic = pbr.metallic_factor;
+                    m.roughness = pbr.roughness_factor;
+                    const float cutoff = f[3] > 0 ? std::clamp(m.alphaCutoff / f[3], -1.f, 1.f) : -1.f;
+                    m.texture = bindMap(src, vertices, pbr.base_color_texture, &Vertex::uv, Role::color, cutoff);
+                    m.metalRough = bindMap(src, vertices, pbr.metallic_roughness_texture, &Vertex::metalUV, Role::data);
                 }
             }
             auto indices = unpackIndices(src.indices, vertices.size());
@@ -275,6 +321,7 @@ struct Loader {
             if (scene.vertices.size() + vertices.size() > static_cast<size_t>(INT32_MAX) ||
                 scene.indices.size() + indices.size() > UINT32_MAX || scene.primitives.size() == UINT32_MAX)
                 throw std::runtime_error("Scene exceeds draw index limits");
+            primitive.bounds = bounds;
             primitive.firstIndex = static_cast<uint32_t>(scene.indices.size());
             primitive.indexCount = static_cast<uint32_t>(indices.size());
             primitive.vertexOffset = static_cast<int32_t>(scene.vertices.size());
@@ -298,6 +345,12 @@ struct Loader {
                 (!p.has_zfar || (p.zfar > p.znear && std::isfinite(p.zfar))))
                 scene.cameras.push_back({name, position, forward, p.yfov, p.znear, p.has_zfar ? p.zfar : 0.0f});
         }
+        // The Sponza preset can supply its own lighting at the disabled lamp markers.
+        if (node.light && node.light->type == cgltf_light_type_point && node.light->intensity == 0 &&
+            node.name && std::string_view(node.name).starts_with("lamp_light_")) {
+            const Vec3 anchor = transformPoint(world, {});
+            if (finite(anchor)) scene.lampAnchors.push_back(anchor);
+        }
         if (!node.mesh) return;
         if (node.skin) { warn("Skipping skinned mesh nodes"); return; }
         const auto [it, inserted] = meshes.try_emplace(node.mesh);
@@ -317,7 +370,7 @@ struct Loader {
 };
 } // namespace
 
-Scene loadScene(const std::filesystem::path& path, bool cutout) {
+Scene loadScene(const std::filesystem::path& path, bool cutout, uint32_t maxSize) {
     cgltf_data* parsed{};
     const cgltf_options options{};
     check(cgltf_parse_file(&options, path.c_str(), &parsed), "Parse " + path.string());
@@ -350,6 +403,8 @@ Scene loadScene(const std::filesystem::path& path, bool cutout) {
         for (size_t i = node->children_count; i > 0; --i) pending.emplace_back(node->children[i-1], world);
     }
     if (loader.scene.draws.empty()) throw std::runtime_error("Selected glTF scene has no supported mesh primitives");
+    loader.decodeTextures(maxSize);
+    loader.scene.layerNames.push_back(path.stem().string());
     return std::move(loader.scene);
 }
 
@@ -378,7 +433,9 @@ LayerGeometry appendGeometry(Scene& destination, Scene source) {
     for (auto primitive : source.primitives) {
         primitive.firstIndex += indexBase;
         primitive.vertexOffset += vertexBase;
-        if (primitive.material.texture) primitive.material.texture += textureBase;
+        auto& m = primitive.material;
+        for (auto* slot : {&m.texture, &m.normal, &m.metalRough, &m.emissive, &m.occlusion})
+            if (*slot) *slot += textureBase;
         destination.primitives.push_back(primitive);
     }
     for (auto& draw : source.draws) draw.primitive += primitiveBase;
@@ -392,6 +449,7 @@ void placeLayer(Scene& destination, const LayerGeometry& layer, Vec3 offset) {
         draw.world.data[12] += offset.x;
         draw.world.data[13] += offset.y;
         draw.world.data[14] += offset.z;
+        draw.layer = uint32_t(destination.layerNames.size()-1);
         destination.draws.push_back(draw);
     }
     destination.bounds.add(low);
@@ -399,8 +457,8 @@ void placeLayer(Scene& destination, const LayerGeometry& layer, Vec3 offset) {
 }
 } // namespace
 
-Scene loadComposition(const std::filesystem::path& base, std::span<const SceneLayer> addons) {
-    auto scene = loadScene(base);
+Scene loadComposition(const std::filesystem::path& base, std::span<const SceneLayer> addons, uint32_t maxSize) {
+    auto scene = loadScene(base, false, maxSize);
     if (addons.empty()) return scene;
     // Rendering options are part of the key: normal and cutout versions of
     // the same asset may contain different primitives.
@@ -413,7 +471,8 @@ Scene loadComposition(const std::filesystem::path& base, std::span<const SceneLa
     for (const auto& addon : addons) {
         try {
             const auto [it, fresh] = loaded.try_emplace(key(addon.path, addon.cutout));
-            if (fresh) it->second = appendGeometry(scene, loadScene(addon.path, addon.cutout));
+            if (fresh) it->second = appendGeometry(scene, loadScene(addon.path, addon.cutout, maxSize));
+            scene.layerNames.push_back(addon.path.stem().string());
             placeLayer(scene, it->second, addon.offset);
         } catch (const std::exception& error) {
             throw std::runtime_error("Add-on " + addon.path.string() + ": " + error.what());

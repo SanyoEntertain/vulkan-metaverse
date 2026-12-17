@@ -4,29 +4,45 @@ project(gltf_viewer LANGUAGES CXX)
 find_package(SDL3 3.2 REQUIRED CONFIG)
 find_package(Vulkan 1.4 REQUIRED COMPONENTS glslc)
 
+include(FetchContent)
+FetchContent_Declare(imgui
+    URL https://codeload.github.com/ocornut/imgui/tar.gz/refs/tags/v1.92.5
+    URL_HASH SHA256=0eb50fe9aeba1a51f96b5843c7f630a32ed2e9362d693c61b87e4fa870cf826d
+    DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
+FetchContent_MakeAvailable(imgui)
+add_library(viewer_ui STATIC
+    ${imgui_SOURCE_DIR}/imgui.cpp ${imgui_SOURCE_DIR}/imgui_draw.cpp
+    ${imgui_SOURCE_DIR}/imgui_tables.cpp ${imgui_SOURCE_DIR}/imgui_widgets.cpp
+    ${imgui_SOURCE_DIR}/backends/imgui_impl_sdl3.cpp
+    ${imgui_SOURCE_DIR}/backends/imgui_impl_vulkan.cpp)
+target_include_directories(viewer_ui SYSTEM PUBLIC ${imgui_SOURCE_DIR} ${imgui_SOURCE_DIR}/backends)
+target_link_libraries(viewer_ui PUBLIC SDL3::SDL3 Vulkan::Vulkan)
+
 set(shader_dir "${CMAKE_CURRENT_BINARY_DIR}/shaders")
-foreach(shader IN ITEMS scene.vert scene.frag)
+foreach(shader IN ITEMS scene.vert scene.frag shadow.vert shadow.frag fullscreen.vert resolve.frag post.frag)
     add_custom_command(
         OUTPUT "${shader_dir}/${shader}.spv"
         COMMAND "${CMAKE_COMMAND}" -E make_directory "${shader_dir}"
         COMMAND Vulkan::glslc --target-env=vulkan1.4
                 "${CMAKE_CURRENT_SOURCE_DIR}/shaders/${shader}" -o "${shader_dir}/${shader}.spv"
-        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/${shader}"
+        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/${shader}" "${CMAKE_CURRENT_SOURCE_DIR}/shaders/frame.glsl"
         VERBATIM)
     list(APPEND shader_outputs "${shader_dir}/${shader}.spv")
 endforeach()
 add_custom_target(viewer_shaders DEPENDS ${shader_outputs})
 
 set(CMAKE_CXX_EXTENSIONS OFF)
-add_library(viewer_scene STATIC src/scene.cpp src/third_party.cpp)
+find_package(Threads REQUIRED)
+add_library(viewer_scene STATIC src/scene.cpp src/texture.cpp src/third_party.cpp)
+target_link_libraries(viewer_scene PRIVATE Threads::Threads)
 target_compile_features(viewer_scene PUBLIC cxx_std_20)
 target_include_directories(viewer_scene PUBLIC src)
 target_include_directories(viewer_scene SYSTEM PRIVATE third_party)
 
-add_executable(gltf_viewer src/main.cpp src/renderer.cpp)
+add_executable(gltf_viewer src/main.cpp src/renderer.cpp src/ui.cpp)
 add_dependencies(gltf_viewer viewer_shaders)
 target_compile_definitions(gltf_viewer PRIVATE VIEWER_SHADER_DIR="${shader_dir}")
-target_link_libraries(gltf_viewer PRIVATE viewer_scene SDL3::SDL3 Vulkan::Vulkan)
+target_link_libraries(gltf_viewer PRIVATE viewer_scene viewer_ui)
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     foreach(target IN ITEMS gltf_viewer viewer_scene)
         target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic -Wno-missing-field-initializers)
