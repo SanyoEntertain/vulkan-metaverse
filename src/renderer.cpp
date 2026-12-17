@@ -204,7 +204,8 @@ struct Renderer::Impl {
     Image depth;
     bool depthInitialized{};
     bool swapchainDirty{true};
-    bool encodeSrgb{};
+    bool encodeSrgb{}, canCapture{};
+    Buffer readback;
 
     ~Impl() {
         if (device) {
@@ -224,6 +225,7 @@ struct Renderer::Impl {
             vertexBuffer.destroy(device);
             indexBuffer.destroy(device);
             staging.destroy(device);
+            readback.destroy(device);
             if (frameDone) vkDestroyFence(device, frameDone, nullptr);
             if (acquired) vkDestroySemaphore(device, acquired, nullptr);
             if (commandPool) vkDestroyCommandPool(device, commandPool, nullptr);
@@ -709,10 +711,12 @@ struct Renderer::Impl {
         }
         const bool split = families.graphics != families.present;
         const std::array queueIndices{families.graphics, families.present};
+        canCapture = caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
         const VkSwapchainCreateInfoKHR info{
             .sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR, .surface = surface, .minImageCount = count,
             .imageFormat = format->format, .imageColorSpace = format->colorSpace, .imageExtent = size,
-            .imageArrayLayers = 1, .imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+            .imageArrayLayers = 1, .imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                (caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_SRC_BIT),
             .imageSharingMode = split ? VK_SHARING_MODE_CONCURRENT : VK_SHARING_MODE_EXCLUSIVE,
             .queueFamilyIndexCount = split ? 2u : 0u, .pQueueFamilyIndices = queueIndices.data(),
             .preTransform = caps.currentTransform, .compositeAlpha = compositeAlpha,
@@ -732,6 +736,7 @@ struct Renderer::Impl {
             createPipelines(format->format);
         }
         extent = size;
+        std::cout << "Framebuffer: " << size.width << 'x' << size.height << std::endl;
         encodeSrgb = format->format == VK_FORMAT_B8G8R8A8_UNORM || format->format == VK_FORMAT_R8G8B8A8_UNORM;
         swapchainDirty = false;
         return true;
@@ -792,11 +797,37 @@ struct Renderer::Impl {
             vkCmdDrawIndexed(command, primitive.indexCount, 1, primitive.firstIndex, primitive.vertexOffset, 0);
         }
         vkCmdEndRendering(command);
-        imageBarrier(command, target.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
-                     colorStage, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_2_NONE, 0);
     }
 
-    bool draw(const Mat4& viewProjection) {
+    void finishImage(VkImage image, bool capture) {
+        if (!capture) {
+            imageBarrier(command, image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+                         colorStage, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_2_NONE, 0);
+            return;
+        }
+        if (!canCapture) throw std::runtime_error("Surface does not support screenshots");
+        makeBuffer(readback, VkDeviceSize(extent.width)*extent.height*4, VK_BUFFER_USAGE_TRANSFER_DST_BIT, hostMemory);
+        imageBarrier(command, image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                     colorStage, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
+        const VkBufferImageCopy copy{.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                                     .imageExtent = {extent.width, extent.height, 1}};
+        vkCmdCopyImageToBuffer(command, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, readback.handle, 1, &copy);
+        imageBarrier(command, image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+                     VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_2_NONE, 0);
+    }
+
+    void saveCapture(const char* file) {
+        check(vkWaitForFences(device, 1, &frameDone, VK_TRUE, UINT64_MAX), "Wait for screenshot");
+        const bool bgra = pipelineFormat == VK_FORMAT_B8G8R8A8_SRGB || pipelineFormat == VK_FORMAT_B8G8R8A8_UNORM;
+        std::unique_ptr<SDL_Surface, decltype(&SDL_DestroySurface)> pixels(
+            SDL_CreateSurfaceFrom(extent.width, extent.height, bgra ? SDL_PIXELFORMAT_BGRA32 : SDL_PIXELFORMAT_RGBA32,
+                                  readback.mapped, extent.width*4), SDL_DestroySurface);
+        if (!pixels || !SDL_SaveBMP(pixels.get(), file)) failSDL("Save screenshot");
+        pixels.reset();
+        readback.destroy(device);
+    }
+
+    bool draw(const Mat4& viewProjection, const char* capture) {
         check(vkWaitForFences(device, 1, &frameDone, VK_TRUE, UINT64_MAX), "Wait for previous frame");
         uint32_t index{};
         // A hidden or suspended surface is not guaranteed to make progress.
@@ -810,6 +841,7 @@ struct Renderer::Impl {
         const auto& image = swapImages[index];
         beginCommands();
         recordDraws(image);
+        finishImage(image.image, capture != nullptr);
         check(vkResetFences(device, 1, &frameDone), "Reset frame fence");
         const VkSemaphoreSubmitInfo wait{
             .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, .semaphore = acquired, .stageMask = colorStage,
@@ -823,6 +855,7 @@ struct Renderer::Impl {
             .swapchainCount = 1, .pSwapchains = &swapchain, .pImageIndices = &index,
         };
         const auto presented = vkQueuePresentKHR(presentQueue, &present);
+        if (capture) saveCapture(capture);
         if (presented == VK_ERROR_OUT_OF_DATE_KHR) { swapchainDirty = true; return false; }
         if (presented == VK_SUBOPTIMAL_KHR) swapchainDirty = true;
         else check(presented, "Present swapchain image");
@@ -846,4 +879,4 @@ Renderer::~Renderer() = default;
 void Renderer::resize() { impl_->swapchainDirty = true; }
 bool Renderer::prepare() { return impl_->prepare(); }
 float Renderer::aspect() const { return static_cast<float>(impl_->extent.width) / static_cast<float>(impl_->extent.height); }
-bool Renderer::draw(const Mat4& viewProjection) { return impl_->draw(viewProjection); }
+bool Renderer::draw(const Mat4& viewProjection, const char* capture) { return impl_->draw(viewProjection, capture); }

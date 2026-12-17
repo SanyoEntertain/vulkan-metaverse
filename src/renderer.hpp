@@ -16,7 +16,7 @@ public:
     void resize();
     bool prepare(); // True when a drawable swapchain is ready.
     float aspect() const;
-    bool draw(const Mat4& viewProjection);
+    bool draw(const Mat4& viewProjection, const char* capture);
 
 private:
     struct Impl;

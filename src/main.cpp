@@ -22,6 +22,8 @@ constexpr std::string_view usage =
     "  --camera NAME          Start at a perspective camera in the base scene.\n"
     "  --speed UNITS          Set normal camera speed in world units per second.\n"
     "  --frames N             Exit after N presented frames.\n"
+    "  --benchmark          Run a repeatable camera sweep (default: 180 frames).\n"
+    "  --capture FILE.bmp   Save the last frame (default: one frame).\n"
     "Click to capture the mouse; Escape to release. Move with WASD,\n"
     "E/Q to rise/descend, Shift to boost, R to reset the view.\n";
 
@@ -31,7 +33,8 @@ struct Options {
     std::string_view camera;
     float speed{};
     uint64_t frameLimit{};
-    bool help{};
+    bool benchmark{}, help{};
+    std::string capture;
 };
 
 float parseFloat(std::string_view text, std::string_view option) {
@@ -54,7 +57,9 @@ Options parseArgs(int argc, char** argv) {
         };
         if (flags && (arg == "--help" || arg == "-h")) { options.help = true; return options; }
         if (flags && arg == "--") { flags = false; continue; }
-        if (flags && arg == "--frames") {
+        if (flags && arg == "--benchmark") options.benchmark = true;
+        else if (flags && arg == "--capture") options.capture = take();
+        else if (flags && arg == "--frames") {
             const auto count = take();
             const auto [end, error] = std::from_chars(count.data(), count.data() + count.size(), options.frameLimit);
             if (error != std::errc{} || end != count.data() + count.size() || options.frameLimit == 0)
@@ -83,6 +88,7 @@ Options parseArgs(int argc, char** argv) {
         }
     }
     if (options.path.empty()) throw std::runtime_error("No glTF scene path provided (see --help)");
+    if (!options.frameLimit) options.frameLimit = options.benchmark ? 180 : (!options.capture.empty() ? 1 : 0);
     return options;
 }
 
@@ -120,7 +126,7 @@ void run(const Options& options) {
     const Sdl sdl;
     const auto title = "glTF Viewer - " + options.path.filename().string();
     const std::unique_ptr<SDL_Window, decltype(&SDL_DestroyWindow)> window(
-        SDL_CreateWindow(title.c_str(), 1280, 720, SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY),
+        SDL_CreateWindow(title.c_str(), 1280, 720, SDL_WINDOW_VULKAN | (options.benchmark ? 0 : SDL_WINDOW_RESIZABLE) | SDL_WINDOW_HIGH_PIXEL_DENSITY),
         SDL_DestroyWindow);
     if (!window) throw std::runtime_error(std::string("Create SDL window: ") + SDL_GetError());
     const SDL_WindowID id = SDL_GetWindowID(window.get());
@@ -131,6 +137,8 @@ void run(const Options& options) {
     uint64_t frames{};
     using Clock = std::chrono::steady_clock;
     auto last = Clock::now();
+    std::vector<double> times;
+    auto previous = last;
     for (;;) {
         SDL_Event event;
         while (SDL_PollEvent(&event)) {
@@ -179,7 +187,28 @@ void run(const Options& options) {
                         axis(keys[SDL_SCANCODE_E], keys[SDL_SCANCODE_Q]), seconds,
                         keys[SDL_SCANCODE_LSHIFT] || keys[SDL_SCANCODE_RSHIFT]);
         }
-        if (renderer.draw(camera.viewProjection(renderer.aspect())) && options.frameLimit && ++frames == options.frameLimit) return;
+        Camera view = camera;
+        if (options.benchmark && options.frameLimit > 1) {
+            const float phase = 6.2831853f * float(frames) / float(options.frameLimit - 1);
+            view.yaw += 0.28f * std::sin(phase);
+            view.position = view.position + camera.forward() * (0.25f * (1.0f - std::cos(phase)));
+        }
+        const bool finalFrame = frames + 1 == options.frameLimit;
+        const char* capture = finalFrame && !options.capture.empty() ? options.capture.c_str() : nullptr;
+        if (!renderer.draw(view.viewProjection(renderer.aspect()), capture)) continue;
+        ++frames;
+        if (options.benchmark) {
+            const auto presented = Clock::now();
+            if (frames > 15 && !finalFrame)
+                times.push_back(std::chrono::duration<double, std::milli>(presented - previous).count());
+            previous = presented;
+            if (finalFrame && !times.empty()) {
+                std::ranges::sort(times);
+                std::cout << "Benchmark: " << times.size() << " frames, median " << times[times.size()/2]
+                          << " ms, p99 " << times[times.size()*99/100] << " ms\n";
+            }
+        }
+        if (finalFrame) return;
     }
 }
 } // namespace
