@@ -1,0 +1,423 @@
+#include "scene.hpp"
+
+#include <cgltf.h>
+#include <stb_image.h>
+
+#include <algorithm>
+#include <climits>
+#include <cstdlib>
+#include <iostream>
+#include <map>
+#include <memory>
+#include <numeric>
+#include <set>
+#include <stdexcept>
+#include <string_view>
+#include <unordered_map>
+#include <utility>
+
+namespace {
+void check(cgltf_result result, std::string_view action) {
+    if (result == cgltf_result_success) return;
+    const char* reason = "unknown error";
+    switch (result) {
+    case cgltf_result_data_too_short: reason = "data is too short or out of bounds"; break;
+    case cgltf_result_unknown_format: reason = "unknown format"; break;
+    case cgltf_result_invalid_json: reason = "invalid JSON"; break;
+    case cgltf_result_invalid_gltf: reason = "invalid glTF"; break;
+    case cgltf_result_invalid_options: reason = "invalid options"; break;
+    case cgltf_result_file_not_found: reason = "file not found"; break;
+    case cgltf_result_io_error: reason = "I/O error"; break;
+    case cgltf_result_out_of_memory: reason = "out of memory"; break;
+    case cgltf_result_legacy_gltf: reason = "legacy glTF"; break;
+    default: break;
+    }
+    throw std::runtime_error(std::string(action) + ": " + reason);
+}
+
+const cgltf_accessor* attribute(const cgltf_primitive& primitive, cgltf_attribute_type type, int set = 0) {
+    for (size_t i = 0; i < primitive.attributes_count; ++i) {
+        const auto& a = primitive.attributes[i];
+        if (a.type == type && a.index == set) return a.data;
+    }
+    return nullptr;
+}
+
+// An accessor's base may be interleaved. Sparse replacement values are always
+// tightly packed, so read them separately rather than reusing the base stride.
+template<class Read>
+void overlaySparse(const cgltf_accessor& accessor, Read read) {
+    if (!accessor.is_sparse) return;
+    const auto& sparse = accessor.sparse;
+    if (sparse.count > accessor.count) throw std::runtime_error("Too many sparse entries");
+    const cgltf_accessor offsets{
+        .component_type = sparse.indices_component_type, .type = cgltf_type_scalar,
+        .offset = sparse.indices_byte_offset, .count = sparse.count,
+        .stride = cgltf_component_size(sparse.indices_component_type), .buffer_view = sparse.indices_buffer_view,
+    };
+    auto values = accessor;
+    values.is_sparse = false;
+    values.offset = sparse.values_byte_offset;
+    values.count = sparse.count;
+    values.stride = cgltf_calc_size(accessor.type, accessor.component_type);
+    values.buffer_view = sparse.values_buffer_view;
+    read(offsets, values);
+}
+
+std::vector<float> unpack(const cgltf_accessor& accessor, cgltf_type type) {
+    if (accessor.type != type) throw std::runtime_error("Unexpected vertex attribute shape");
+    const size_t components = cgltf_num_components(type);
+    if (accessor.count > static_cast<size_t>(INT32_MAX)) throw std::runtime_error("Too many vertices");
+    std::vector<float> output(accessor.count * components);
+    auto base = accessor;
+    base.is_sparse = false;
+    if (cgltf_accessor_unpack_floats(&base, output.data(), output.size()) != output.size())
+        throw std::runtime_error("Cannot unpack vertex attribute");
+    overlaySparse(accessor, [&](const auto& offsets, const auto& values) {
+        std::vector<float> replacements(values.count * components);
+        if (cgltf_accessor_unpack_floats(&values, replacements.data(), replacements.size()) != replacements.size())
+            throw std::runtime_error("Cannot unpack sparse vertex attribute");
+        for (size_t i = 0; i < offsets.count; ++i) {
+            const size_t at = cgltf_accessor_read_index(&offsets, i);
+            if (at >= accessor.count) throw std::runtime_error("Sparse vertex index is out of bounds");
+            std::copy_n(replacements.data() + i * components, components, output.data() + at * components);
+        }
+    });
+    if (!std::all_of(output.begin(), output.end(), [](float v) { return std::isfinite(v); }))
+        throw std::runtime_error("Non-finite vertex attribute");
+    return output;
+}
+
+std::vector<uint32_t> unpackIndices(const cgltf_accessor* accessor, size_t vertexCount) {
+    const size_t count = accessor ? accessor->count : vertexCount;
+    if (count == 0 || count % 3 || count > UINT32_MAX) throw std::runtime_error("Invalid triangle index count");
+    std::vector<uint32_t> indices(count);
+    if (!accessor) {
+        std::iota(indices.begin(), indices.end(), 0u);
+        return indices;
+    }
+    auto base = *accessor;
+    base.is_sparse = false;
+    if (base.buffer_view && cgltf_accessor_unpack_indices(&base, indices.data(), sizeof(uint32_t), count) != count)
+        throw std::runtime_error("Cannot unpack triangle indices");
+    overlaySparse(*accessor, [&](const auto& offsets, const auto& values) {
+        for (size_t i = 0; i < offsets.count; ++i) {
+            const size_t at = cgltf_accessor_read_index(&offsets, i);
+            if (at >= count) throw std::runtime_error("Sparse triangle index is out of bounds");
+            indices[at] = static_cast<uint32_t>(cgltf_accessor_read_index(&values, i));
+        }
+    });
+    if (std::any_of(indices.begin(), indices.end(), [=](uint32_t i) { return i >= vertexCount; }))
+        throw std::runtime_error("Triangle index is out of bounds");
+    return indices;
+}
+
+Texture::Wrap wrap(cgltf_wrap_mode mode) {
+    if (mode == cgltf_wrap_mode_clamp_to_edge) return Texture::Wrap::clamp;
+    if (mode == cgltf_wrap_mode_mirrored_repeat) return Texture::Wrap::mirroredRepeat;
+    return Texture::Wrap::repeat;
+}
+
+stbi_uc* loadImage(const cgltf_image& image, const std::filesystem::path& folder, int& width, int& height) {
+    if (image.buffer_view) {
+        const auto* bytes = cgltf_buffer_view_data(image.buffer_view);
+        if (!bytes || image.buffer_view->size > INT_MAX) throw std::runtime_error("Invalid image buffer view");
+        return stbi_load_from_memory(bytes, static_cast<int>(image.buffer_view->size), &width, &height, nullptr, 4);
+    }
+    if (!image.uri) throw std::runtime_error("Texture image has no data");
+    const std::string_view uri(image.uri);
+    if (uri.starts_with("data:")) {
+        const auto comma = uri.find(',');
+        if (comma == uri.npos || !uri.substr(0, comma).ends_with(";base64"))
+            throw std::runtime_error("Texture data URI must be base64");
+        const auto encoded = uri.substr(comma + 1);
+        if (encoded.empty() || encoded.size() % 4 != 0) throw std::runtime_error("Invalid base64 image length");
+        const size_t size = encoded.size() / 4 * 3 - (encoded.ends_with("==") ? 2 : encoded.ends_with('=') ? 1 : 0);
+        if (size > INT_MAX) throw std::runtime_error("Texture data URI is too large");
+        void* bytes{};
+        const cgltf_options options{};
+        check(cgltf_load_buffer_base64(&options, size, encoded.data(), &bytes), "Decode texture data URI");
+        const std::unique_ptr<void, decltype(&std::free)> owned(bytes, std::free);
+        return stbi_load_from_memory(static_cast<const stbi_uc*>(bytes), static_cast<int>(size), &width, &height, nullptr, 4);
+    }
+    if (uri.starts_with('/') || uri.find(':') != uri.npos) throw std::runtime_error("Expected a relative texture URI");
+    std::string file(uri);
+    file.resize(cgltf_decode_uri(file.data()));
+    if (file.starts_with('/') || file.find('\0') != file.npos) throw std::runtime_error("Invalid texture path");
+    return stbi_load((folder / file).c_str(), &width, &height, nullptr, 4);
+}
+
+struct LoadedPrimitive {
+    uint32_t index;
+    Bounds bounds;
+};
+
+struct Loader {
+    const std::filesystem::path folder;
+    const bool cutout;
+    Scene scene;
+    std::unordered_map<const cgltf_texture*, uint32_t> textures;
+    std::unordered_map<const cgltf_mesh*, std::vector<LoadedPrimitive>> meshes;
+    std::set<std::string_view> warnings;
+
+    void warn(std::string_view message) {
+        if (warnings.insert(message).second) std::cerr << "Warning: " << message << '\n';
+    }
+
+    uint32_t getTexture(const cgltf_texture& source) {
+        if (const auto found = textures.find(&source); found != textures.end()) return found->second;
+        if (!source.image) throw std::runtime_error("Texture has no PNG/JPEG source (compressed textures are unsupported)");
+        Texture texture;
+        int width{}, height{};
+        const std::unique_ptr<stbi_uc, decltype(&stbi_image_free)> pixels(
+            loadImage(*source.image, folder, width, height), stbi_image_free);
+        if (!pixels) {
+            const char* reason = stbi_failure_reason();
+            throw std::runtime_error(std::string("Cannot decode PNG/JPEG texture: ") + (reason ? reason : "unknown error"));
+        }
+        texture.width = static_cast<uint32_t>(width);
+        texture.height = static_cast<uint32_t>(height);
+        texture.rgba.assign(pixels.get(), pixels.get() + size_t(width) * size_t(height) * 4);
+        if (const auto* sampler = source.sampler) {
+            texture.wrapU = wrap(sampler->wrap_s);
+            texture.wrapV = wrap(sampler->wrap_t);
+            texture.linearMag = sampler->mag_filter != cgltf_filter_type_nearest;
+            texture.linearMin = sampler->min_filter != cgltf_filter_type_nearest &&
+                                sampler->min_filter != cgltf_filter_type_nearest_mipmap_nearest &&
+                                sampler->min_filter != cgltf_filter_type_nearest_mipmap_linear;
+        }
+        if (scene.textures.size() == UINT32_MAX) throw std::runtime_error("Too many textures");
+        const auto slot = static_cast<uint32_t>(scene.textures.size());
+        scene.textures.push_back(std::move(texture));
+        textures.emplace(&source, slot);
+        return slot;
+    }
+
+    std::vector<LoadedPrimitive> loadMesh(const cgltf_mesh& mesh) {
+        std::vector<LoadedPrimitive> result;
+        for (size_t p = 0; p < mesh.primitives_count; ++p) {
+            const auto& src = mesh.primitives[p];
+            if (src.type != cgltf_primitive_type_triangles) { warn("Skipping non-triangle-list primitives"); continue; }
+            if (src.has_draco_mesh_compression && !attribute(src, cgltf_attribute_type_position)) {
+                warn("Skipping Draco primitives without a fallback"); continue;
+            }
+            if (src.material && src.material->alpha_mode == cgltf_alpha_mode_blend && !cutout) {
+                warn("Skipping BLEND primitives; use --cutout for foliage add-ons"); continue;
+            }
+            if (src.targets_count) warn("Ignoring morph targets and drawing the base mesh");
+
+            const auto* positions = attribute(src, cgltf_attribute_type_position);
+            if (!positions) throw std::runtime_error("Triangle primitive has no POSITION attribute");
+            const auto xyz = unpack(*positions, cgltf_type_vec3);
+            std::vector<Vertex> vertices(positions->count);
+            for (size_t i = 0; i < vertices.size(); ++i) vertices[i].position = {xyz[i*3], xyz[i*3+1], xyz[i*3+2]};
+            const auto* normals = attribute(src, cgltf_attribute_type_normal);
+            if (normals) {
+                const auto values = unpack(*normals, cgltf_type_vec3);
+                for (size_t i = 0; i < vertices.size(); ++i) vertices[i].normal = {values[i*3], values[i*3+1], values[i*3+2]};
+            }
+            if (const auto* colors = attribute(src, cgltf_attribute_type_color)) {
+                const size_t n = colors->type == cgltf_type_vec3 ? 3 : 4;
+                const auto values = unpack(*colors, n == 3 ? cgltf_type_vec3 : cgltf_type_vec4);
+                for (size_t i = 0; i < vertices.size(); ++i)
+                    vertices[i].color = {values[i*n], values[i*n+1], values[i*n+2], n == 4 ? values[i*n+3] : 1.0f};
+            }
+
+            Primitive primitive;
+            if (const auto* material = src.material) {
+                primitive.material.doubleSided = material->double_sided;
+                primitive.material.unlit = material->unlit;
+                if (material->alpha_mode == cgltf_alpha_mode_mask)
+                    primitive.material.alphaCutoff = std::max(0.0f, material->alpha_cutoff);
+                else if (material->alpha_mode == cgltf_alpha_mode_blend) {
+                    warn("Rendering BLEND primitives as alpha cutouts (threshold 0.5)");
+                    primitive.material.alphaCutoff = 0.5f;
+                }
+                if (material->has_pbr_metallic_roughness) {
+                    const auto& pbr = material->pbr_metallic_roughness;
+                    const auto* f = pbr.base_color_factor;
+                    primitive.material.baseColor = {f[0], f[1], f[2], f[3]};
+                    const auto& texture = pbr.base_color_texture;
+                    if (texture.texture) {
+                        const auto& t = texture.transform;
+                        const int set = texture.has_transform && t.has_texcoord ? t.texcoord : texture.texcoord;
+                        const auto* uvs = attribute(src, cgltf_attribute_type_texcoord, set);
+                        if (!uvs) throw std::runtime_error("Base color texture uses a missing TEXCOORD attribute");
+                        const auto values = unpack(*uvs, cgltf_type_vec2);
+                        const float c = std::cos(t.rotation), s = std::sin(t.rotation);
+                        for (size_t i = 0; i < vertices.size(); ++i) {
+                            Vec2 uv{values[i*2], values[i*2+1]};
+                            if (texture.has_transform) {
+                                const float u = uv.x*t.scale[0], v = uv.y*t.scale[1];
+                                uv = {t.offset[0] + c*u - s*v, t.offset[1] + s*u + c*v};
+                            }
+                            vertices[i].uv = uv;
+                        }
+                        primitive.material.texture = getTexture(*texture.texture);
+                    }
+                }
+            }
+            auto indices = unpackIndices(src.indices, vertices.size());
+            Bounds bounds;
+            for (const uint32_t i : indices) bounds.add(vertices[i].position);
+            if (!normals && !primitive.material.unlit) {
+                if (indices.size() > static_cast<size_t>(INT32_MAX)) throw std::runtime_error("Too many flat-shaded vertices");
+                std::vector<Vertex> flat;
+                flat.reserve(indices.size());
+                for (size_t i = 0; i < indices.size(); i += 3) {
+                    auto a = vertices[indices[i]], b = vertices[indices[i+1]], c = vertices[indices[i+2]];
+                    a.normal = b.normal = c.normal = normalized(cross(normalized(b.position-a.position), normalized(c.position-a.position)));
+                    flat.insert(flat.end(), {a, b, c});
+                }
+                vertices = std::move(flat);
+                std::iota(indices.begin(), indices.end(), 0u);
+            }
+            if (scene.vertices.size() + vertices.size() > static_cast<size_t>(INT32_MAX) ||
+                scene.indices.size() + indices.size() > UINT32_MAX || scene.primitives.size() == UINT32_MAX)
+                throw std::runtime_error("Scene exceeds draw index limits");
+            primitive.firstIndex = static_cast<uint32_t>(scene.indices.size());
+            primitive.indexCount = static_cast<uint32_t>(indices.size());
+            primitive.vertexOffset = static_cast<int32_t>(scene.vertices.size());
+            result.push_back({static_cast<uint32_t>(scene.primitives.size()), bounds});
+            scene.vertices.insert(scene.vertices.end(), vertices.begin(), vertices.end());
+            scene.indices.insert(scene.indices.end(), indices.begin(), indices.end());
+            scene.primitives.push_back(primitive);
+        }
+        return result;
+    }
+
+    void addNode(const cgltf_node& node, const Mat4& world) {
+        if (node.camera && node.camera->type == cgltf_camera_type_perspective) {
+            const auto& p = node.camera->data.perspective;
+            const char* name = node.camera->name ? node.camera->name : node.name;
+            const Vec3 position{world.data[12], world.data[13], world.data[14]};
+            // glTF cameras look down their local -Z axis.
+            const Vec3 forward = normalized({-world.data[8], -world.data[9], -world.data[10]});
+            if (name && finite(position) && finite(forward) && length(forward) > 0 &&
+                p.yfov > 0 && p.yfov < 3.14159265f && p.znear > 0 && std::isfinite(p.znear) &&
+                (!p.has_zfar || (p.zfar > p.znear && std::isfinite(p.zfar))))
+                scene.cameras.push_back({name, position, forward, p.yfov, p.znear, p.has_zfar ? p.zfar : 0.0f});
+        }
+        if (!node.mesh) return;
+        if (node.skin) { warn("Skipping skinned mesh nodes"); return; }
+        const auto [it, inserted] = meshes.try_emplace(node.mesh);
+        if (inserted) it->second = loadMesh(*node.mesh);
+        const bool flip = mirrored(world);
+        for (const auto& primitive : it->second) {
+            scene.draws.push_back({world, primitive.index, flip});
+            for (int i = 0; i < 8; ++i) {
+                const auto& b = primitive.bounds;
+                const Vec3 corner{i & 1 ? b.high.x : b.low.x, i & 2 ? b.high.y : b.low.y, i & 4 ? b.high.z : b.low.z};
+                const Vec3 point = transformPoint(world, corner);
+                if (!finite(point)) throw std::runtime_error("Non-finite world-space bounds");
+                scene.bounds.add(point);
+            }
+        }
+    }
+};
+} // namespace
+
+Scene loadScene(const std::filesystem::path& path, bool cutout) {
+    cgltf_data* parsed{};
+    const cgltf_options options{};
+    check(cgltf_parse_file(&options, path.c_str(), &parsed), "Parse " + path.string());
+    const std::unique_ptr<cgltf_data, decltype(&cgltf_free)> data(parsed, cgltf_free);
+    if (!data->asset.version || std::string_view(data->asset.version) != "2.0")
+        throw std::runtime_error("Expected a glTF 2.0 asset");
+    for (size_t i = 0; i < data->extensions_required_count; ++i) {
+        const std::string_view ext(data->extensions_required[i]);
+        if (ext != "KHR_materials_unlit" && ext != "KHR_texture_transform")
+            throw std::runtime_error("Unsupported required glTF extension: " + std::string(ext));
+    }
+    check(cgltf_validate(data.get()), "Validate glTF structure");
+    check(cgltf_load_buffers(&options, data.get(), path.c_str()), "Load glTF buffers");
+    check(cgltf_validate(data.get()), "Validate loaded glTF");
+    const cgltf_scene* selected = data->scene ? data->scene : data->scenes_count ? &data->scenes[0] : nullptr;
+    if (!selected) throw std::runtime_error("glTF contains no scenes");
+
+    Loader loader{path.parent_path(), cutout};
+    loader.scene.textures.push_back({1, 1, {255, 255, 255, 255}});
+    using Pending = std::pair<const cgltf_node*, Mat4>;
+    std::vector<Pending> pending;
+    for (size_t i = selected->nodes_count; i > 0; --i) pending.emplace_back(selected->nodes[i-1], Mat4::identity());
+    while (!pending.empty()) {
+        const auto [node, parent] = pending.back();
+        pending.pop_back();
+        Mat4 local;
+        cgltf_node_transform_local(node, local.data);
+        const Mat4 world = parent * local;
+        loader.addNode(*node, world);
+        for (size_t i = node->children_count; i > 0; --i) pending.emplace_back(node->children[i-1], world);
+    }
+    if (loader.scene.draws.empty()) throw std::runtime_error("Selected glTF scene has no supported mesh primitives");
+    return std::move(loader.scene);
+}
+
+namespace {
+struct LayerGeometry {
+    std::vector<Draw> draws;
+    Bounds bounds;
+};
+
+LayerGeometry appendGeometry(Scene& destination, Scene source) {
+    if (destination.vertices.size() + source.vertices.size() > static_cast<size_t>(INT32_MAX) ||
+        destination.indices.size() + source.indices.size() > UINT32_MAX ||
+        destination.primitives.size() + source.primitives.size() > UINT32_MAX ||
+        destination.textures.size() + source.textures.size() - 1 > UINT32_MAX)
+        throw std::runtime_error("Composed scene exceeds draw index limits");
+
+    const auto vertexBase = static_cast<int32_t>(destination.vertices.size());
+    const auto indexBase = static_cast<uint32_t>(destination.indices.size());
+    const auto primitiveBase = static_cast<uint32_t>(destination.primitives.size());
+    const auto textureBase = static_cast<uint32_t>(destination.textures.size() - 1);
+    destination.vertices.insert(destination.vertices.end(), source.vertices.begin(), source.vertices.end());
+    destination.indices.insert(destination.indices.end(), source.indices.begin(), source.indices.end());
+    // Keep the shared white texture at slot zero; only move real textures.
+    for (size_t i = 1; i < source.textures.size(); ++i)
+        destination.textures.push_back(std::move(source.textures[i]));
+    for (auto primitive : source.primitives) {
+        primitive.firstIndex += indexBase;
+        primitive.vertexOffset += vertexBase;
+        if (primitive.material.texture) primitive.material.texture += textureBase;
+        destination.primitives.push_back(primitive);
+    }
+    for (auto& draw : source.draws) draw.primitive += primitiveBase;
+    return {std::move(source.draws), source.bounds};
+}
+
+void placeLayer(Scene& destination, const LayerGeometry& layer, Vec3 offset) {
+    const Vec3 low = layer.bounds.low + offset, high = layer.bounds.high + offset;
+    if (!finite(low) || !finite(high)) throw std::runtime_error("Non-finite translated bounds");
+    for (auto draw : layer.draws) {
+        draw.world.data[12] += offset.x;
+        draw.world.data[13] += offset.y;
+        draw.world.data[14] += offset.z;
+        destination.draws.push_back(draw);
+    }
+    destination.bounds.add(low);
+    destination.bounds.add(high);
+}
+} // namespace
+
+Scene loadComposition(const std::filesystem::path& base, std::span<const SceneLayer> addons) {
+    auto scene = loadScene(base);
+    if (addons.empty()) return scene;
+    // Rendering options are part of the key: normal and cutout versions of
+    // the same asset may contain different primitives.
+    using Key = std::pair<std::filesystem::path, bool>;
+    auto key = [](const std::filesystem::path& path, bool cutout) -> Key {
+        return {std::filesystem::absolute(path).lexically_normal(), cutout};
+    };
+    std::map<Key, LayerGeometry> loaded;
+    loaded.emplace(key(base, false), LayerGeometry{scene.draws, scene.bounds});
+    for (const auto& addon : addons) {
+        try {
+            const auto [it, fresh] = loaded.try_emplace(key(addon.path, addon.cutout));
+            if (fresh) it->second = appendGeometry(scene, loadScene(addon.path, addon.cutout));
+            placeLayer(scene, it->second, addon.offset);
+        } catch (const std::exception& error) {
+            throw std::runtime_error("Add-on " + addon.path.string() + ": " + error.what());
+        }
+    }
+    return scene;
+}

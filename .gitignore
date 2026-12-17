@@ -1,0 +1,21 @@
+# Local Intel datasets and derived runtime assets
+/samples/
+/cache/
+/captures/
+
+# Out-of-tree builds, CMake and shader outputs
+/build*/
+/cmake-build-*/
+/CMakeFiles/
+/CMakeCache.txt
+/cmake_install.cmake
+/CTestTestfile.cmake
+/Testing/
+/compile_commands.json
+*.spv
+
+# Local developer state
+/.cache/
+/.idea/
+/.vscode/
+/imgui.ini
