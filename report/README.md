@@ -43,7 +43,7 @@ Polygon 렌더링과 Gaussian Splatting에 각각 별도의 Vulkan 그래픽스 
 **모델 배치.** 노드 계층을 따라 누적한 변환을 $N$, 모델의 bounding box 하단 중심을 $b$라 할 때, 목표 위치 $t$에 배치한 정점 $p$의 클립 좌표는 다음과 같다.
 
 $$
-p_{\mathrm{clip}} = P\,V\,T(t)\,R_y(\theta)\,S(s)\,T(-b)\,N\,p
+p_{\mathrm{clip}} = P V T(t) R_y(\theta) S(s) T(-b) N p
 $$
 
 하단 중심을 기준으로 배율 $s$와 Y축 회전각 $\theta$를 적용해 크기나 방향이 달라져도 바닥에 닿는 위치를 유지했으며, 같은 모델을 여러 곳에 배치할 때는 메시와 재질을 공유하고 변환 행렬과 bounding box만 개별적으로 관리했다.
@@ -51,11 +51,11 @@ $$
 **삼각형 분할.** 각 프리미티브의 삼각형 수 $F$를 기준으로 LOD별 목표 splat 수 $B$를 정했다. 면적이 $A$인 삼각형의 각 변을 $n$등분하면 같은 면적의 삼각형 셀 $n \times n$개가 생성된다.
 
 $$
-B = \operatorname{clamp}\!\left(96\sqrt{F},\,2048,\,65536\right)
+B = \operatorname{clamp}\left(96\sqrt{F}, 2048, 65536\right)
 $$
 
 $$
-n = \left\lfloor \operatorname{clamp}\!\left(\sqrt{\frac{B A}{\sum_j A_j}},\,1,\,255\right) \right\rfloor
+n = \left\lfloor \operatorname{clamp}\left(\sqrt{\frac{B A}{\sum_j A_j}}, 1, 255\right) \right\rfloor
 $$
 
 ![삼각형 분할과 타원형 splat 배치](https://raw.githubusercontent.com/SanyoEntertain/vulkan-metaverse/688a852f6a8ac3c70d2311917206c622468a0891/report/media/sampling.png)
@@ -71,7 +71,7 @@ Medium 및 Low LOD에서는 $B$를 각각 High LOD 설정의 1/4과 1/16로 줄�
 Opaque 표면은 먼저 픽셀별로 가장 가까운 깊이를 기록한다. 이후 원본 삼각형 내부에서 normalized radius $r \leq 1$ 조건을 만족하고 깊이 검사를 통과한 프래그먼트에 다음 가중치를 적용해 Direct Lighting과 Indirect Lighting을 채널별로 합성한다.
 
 $$
-w = \exp\!\left(-4.5\,r^2\right)
+w = \exp\left(-4.5 r^2\right)
 $$
 
 $$
