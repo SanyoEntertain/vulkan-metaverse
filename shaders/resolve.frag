@@ -4,6 +4,8 @@ layout(location=0) in vec2 uv;
 layout(binding=1) uniform sampler2D directMap;
 layout(binding=2) uniform sampler2D indirectMap;
 layout(binding=3) uniform sampler2D depthMap;
+layout(binding=4) uniform sampler2D bounceMap;
+layout(binding=5) uniform sampler2D diffuseMap;
 layout(location=0) out vec4 result;
 
 vec3 ray(vec2 st) {
@@ -80,7 +82,23 @@ void main() {
     vec3 indirect = texture(indirectMap,uv).rgb;
     bool background = texture(depthMap,uv).r >= 1.;
     float ao = (!background && frame.postParams.y > 0) ? gtao(position(uv)) : 1.;
+    vec3 bounce=vec3(0);
+    if (!background && frame.gi.z>0. && (channel()==0 || channel()==9 || channel()==10 || channel()==13)) {
+        float z=position(uv).z;
+        float sum=0.;
+        for (int i=0;i<4;++i) {
+            vec2 at=uv+(vec2(i&1,i>>1)-.5)*2./frame.screen.xy;
+            vec4 sampleGI=texture(bounceMap,at);
+            float w=1.-smoothstep(.005,.05,abs(sampleGI.w-z)/z);
+            bounce+=w*sampleGI.rgb;
+            sum+=w;
+        }
+        // Local correction only: reduce overlap with baked diffuse transport.
+        bounce*=texture(diffuseMap,uv).rgb*frame.gi.z/(max(sum,.25)*(1.+frame.gi.x));
+        indirect+=bounce;
+    }
     vec3 hdr = direct.rgb + ao*indirect;
+    if (channel()==13) hdr=bounce;
     if (background && (channel()==0 || channel()==10)) hdr += (1-direct.a)*skyColor();
     if (channel()==7) hdr = vec3(background ? 0 : 1./(1.+position(uv).z*.15));
     if (channel()==8) hdr = vec3(ao);

@@ -2,6 +2,7 @@
 /samples/
 /cache/
 /captures/
+/results/
 
 # Out-of-tree builds, CMake and shader outputs
 /build*/

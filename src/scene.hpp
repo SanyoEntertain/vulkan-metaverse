@@ -28,6 +28,7 @@ struct Texture {
     std::vector<std::vector<uint8_t>> mips; // Additional levels, excluding rgba.
     // For BC textures, rgba and mips contain complete 16-byte 4x4 blocks.
     enum class Encoding { rgba8, bc5, bc7 } encoding{Encoding::rgba8};
+    uint64_t sourceKey{};
     uint64_t cacheKey{}; // Nonzero only when a cooked asset was verified.
 };
 
@@ -91,13 +92,47 @@ struct Scene {
 inline constexpr size_t maxLamps = 24;
 std::vector<Vec3> bindSponzaLamps(Scene& scene);
 
+struct ModelTag {
+    std::string id, label;
+    bool environment{true};
+};
+
 struct SceneLayer {
     std::filesystem::path path;
     Vec3 offset;
     bool cutout{}; // Treat BLEND primitives in this asset as an alpha mask.
     float yawDegrees{}, scale{1};
     bool groundAnchor{}; // Place the source bounds' bottom center at offset instead of its origin.
+    ModelTag tag;
 };
+
+// One control per asset type, one spatial bound per placement. A placement can
+// contain multiple mesh nodes, materials and lights, all using the same group.
+struct ModelGroup {
+    ModelTag tag;
+    uint32_t count{}, draws{};
+    Bounds bounds, representative;
+    bool shown{true}, gaussian{};
+};
+struct ModelInstance {
+    size_t group{};
+    Bounds bounds;
+};
+struct ModelRegistry {
+    std::vector<ModelGroup> groups;
+    std::vector<ModelInstance> instances; // indexed by Draw::layer and Light::layer
+    Bounds environmentBounds;
+    std::vector<uint8_t> beforeSolo;
+
+    const ModelGroup& forLayer(size_t layer) const { return groups[instances[layer].group]; }
+    bool environmentVisible() const;
+    void solo(size_t index);
+    void restore();
+    void reset();
+    std::vector<size_t> sweepTargets() const;
+};
+ModelRegistry registerModels(const Scene& scene, std::span<const SceneLayer> addons = {},
+                             ModelTag base = {"scene", "Scene"});
 
 void prepareTexture(Texture& texture, uint32_t maxSize, float cutoff = -1);
 Scene loadScene(const std::filesystem::path& path, bool cutout = false, uint32_t maxSize = 2048);

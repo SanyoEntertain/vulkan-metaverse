@@ -35,7 +35,7 @@ void checkLighting(const std::filesystem::path& path) {
     expect(length(scene.primitives.at(1).material.emission-Vec3{8,4,2})<1e-5f,"Emissive strength and shared material");
     expect(scene.lights.front().intensity==0,"Original glTF marker unchanged");
     RenderSettings s;
-    s.visible = {1,1};
+    s.models=registerModels(scene,addon);
     s.lamps = bindSponzaLamps(scene);
     Camera camera;
     LightGrid grid;
@@ -52,12 +52,14 @@ void checkLighting(const std::filesystem::path& path) {
     expect(night.horizon.w==1 && night.sky.w<day.sky.w && night.lampInfo.y>0,"Lunar sky and local lighting");
     expect(stats.activeLights==1 && grid.records.at(0).directionOuter.w==-2 && !grid.indices.empty(),"Clustered lamp with stable shadow slot");
     expect(lampTint(2000).z < lampTint(4000).z,"Lamp color temperature");
-    s.visible[0]=0;
+    s.models.groups[0].shown=false;
     expect(update().lampInfo.y==0 && stats.activeLights==0,"Hide base layer and its lighting together");
 }
 
 void checkPunctualLights(const std::filesystem::path& fixture) {
-    const SceneLayer layers[] = {{fixture,{0,0,-4}}, {fixture,{4,0,-4}}};
+    SceneLayer layers[] = {{fixture,{0,0,-4}}, {fixture,{4,0,-4}}};
+    layers[0].tag={"a","Light A",false};
+    layers[1].tag={"b","Light B",false};
     const auto scene = loadComposition(fixture,layers);
     expect(scene.lights.size()==9,"Three lights per instance");
     const auto& point = scene.lights.at(3);
@@ -67,7 +69,8 @@ void checkPunctualLights(const std::filesystem::path& fixture) {
     expect(spot.range==0 && spot.direction.z==-1 && std::abs(spot.outerCos-std::cos(.5f))<1e-5f &&
            spot.innerCos>spot.outerCos && scene.lights.at(5).directional,"Spot cone and local -Z");
     RenderSettings settings;
-    settings.visible = {0,1,0};
+    settings.models=registerModels(scene,layers);
+    settings.models.groups[0].shown=settings.models.groups[2].shown=false;
     Camera camera;
     camera.aim({0,0,-1});
     Frame frame(camera,1,scene.bounds,settings,false);
@@ -79,7 +82,7 @@ void checkPunctualLights(const std::filesystem::path& fixture) {
     expect(grid.indices.at(cell+1)-grid.indices.at(cell)==1 && grid.indices.at(grid.indices[cell])==2,
            "Point sphere must cover the central tile at depth 3");
     expect(grid.indices.at(LightGrid::cells-1)==grid.indices.at(LightGrid::cells),"Exclude distant slices");
-    settings.visible[1] = 0;
+    settings.models.groups[1].shown=false;
     grid.build(frame,settings,scene.lights,stats);
     expect(!stats.activeLights && grid.records.empty() && grid.indices.empty() &&
            frame.lampInfo.z==0 && frame.lampInfo.w==0,"Hiding all layers clears the light grid");

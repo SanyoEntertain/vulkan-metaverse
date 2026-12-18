@@ -4,7 +4,9 @@ layout(set=0,binding=0,std140) uniform Frame {
     vec4 sun, sunColor, sky, ground, postParams, projection;
     mat4 skyProjection[5];
     vec4 lampInfo, lamps[24], lampColor, horizon;
-    vec4 screen;
+    vec4 screen; // xy resolution, z splat scale, w history valid
+    vec4 gi; // probe strength, reflection strength, SSGI strength, preset
+    mat4 previous;
 } frame;
 
 layout(push_constant) uniform Draw {
@@ -13,6 +15,8 @@ layout(push_constant) uniform Draw {
     vec4 emission; // w: normal strength
     vec4 factors;  // metallic, roughness, occlusion strength, alpha cutoff
     uint flags;
+    uint splatBase, splatStride;
+    float splatDepthTolerance;
 } draw;
 
 const float PI = 3.14159265;

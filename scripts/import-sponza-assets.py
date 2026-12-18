@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Stage the local ZIPs listed in sponza-stress-assets.tsv, without overwriting assets."""
+"""Stage the local ZIPs listed in sponza-assets.tsv, without overwriting assets."""
 
 import argparse
 import json
@@ -66,10 +66,10 @@ def main():
     parser.add_argument('source', nargs='?', type=Path, default=Path.home() / 'Downloads/temp-models')
     args = parser.parse_args()
     ASSETS.mkdir(parents=True, exist_ok=True)
-    for line in (SCRIPTS / 'sponza-stress-assets.tsv').read_text().splitlines():
+    for line in (SCRIPTS / 'sponza-assets.tsv').read_text().splitlines():
         if not line or line.startswith('#'):
             continue
-        asset, filename, model, _ = line.split('\t')
+        asset, filename, model, _scale, _label = line.split('\t')
         dest = ASSETS / asset
         if dest.exists() or dest.is_symlink():
             if (dest / model).is_file():

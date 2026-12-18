@@ -1,6 +1,7 @@
 #pragma once
 
 #include "camera.hpp"
+#include <array>
 #include <cstdint>
 #include <vector>
 
@@ -9,6 +10,10 @@ struct Lighting {
     Vec3 sunColor, skyColor, bounce, horizon;
     bool moon{};
     float lampKelvin{2500};
+    bool matches(const Lighting& b) const {
+        return azimuth==b.azimuth && elevation==b.elevation && power==b.power && sky==b.sky &&
+            lamps==b.lamps && lampKelvin==b.lampKelvin && length(sunColor-b.sunColor)==0;
+    }
 };
 inline constexpr Lighting presets[] = {
     {150, 75, 6.4f, 1, .1f, 0, {1,.89f,.74f}, {.26f,.52f,1.05f}, {.35f,.30f,.25f}, {.84f,1.01f,1.23f}},
@@ -28,7 +33,7 @@ inline Vec3 lampTint(float kelvin) {
     return {1, (-.9689f*x+1.8758f*y+.0415f*z)/red, std::max(0.f,(.0557f*x-.204f*y+1.057f*z)/red)};
 }
 
-// Cube faces in +X,-X,+Y,-Y,+Z,-Z order, matching lampVisibility in scene.frag.
+// Cube faces in +X,-X,+Y,-Y,+Z,-Z order, matching lampVisibility in pbr.glsl.
 inline constexpr float lampNear = .06f, lampRange = 6.f;
 inline Mat4 lampMatrix(Vec3 origin, unsigned face) {
     constexpr Vec3 forward[] = {{1,0,0},{-1,0,0},{0,1,0},{0,-1,0},{0,0,1},{0,0,-1}};
@@ -44,20 +49,30 @@ inline Mat4 lampMatrix(Vec3 origin, unsigned face) {
     return m;
 }
 inline constexpr const char* presetNames[] = {"Daylight", "Sunset", "Night"};
-inline constexpr const char* debugNames[] = {"Final", "Base color", "Normals", "Roughness", "Metallic", "Emission", "Shadow", "Depth", "AO", "Indirect", "HDR"};
+inline constexpr const char* debugNames[] = {"Final", "Base color", "Normals", "Roughness", "Metallic", "Emission", "Shadow", "Depth", "AO", "Indirect", "HDR", "Splat coverage", "Probe bounce", "SSGI"};
 
 struct RenderSettings {
     int preset{}, debug{};
     Lighting light = presets[0];
     bool shadows{true}, ibl{true}, skyOcclusion{true}, ao{true}, bloom{true}, fxaa{true}, normals{true}, blend{true}, foliage{true};
     float aoRadius{.65f}, aoStrength{1.1f}, bloomStrength{.08f};
-    std::vector<uint8_t> visible;
     std::vector<Vec3> lamps;
+    ModelRegistry models;
+    std::filesystem::path surfaceCache, giCache;
+    bool probes{}, reflections{}, ssgi{};
+    int lod{}; // 0: auto, 1..3: fixed
+    float splatScale{1}, giStrength{1};
+    bool shown(const Draw& d) const { return models.forLayer(d.layer).shown; }
+    bool gaussian(const Draw& d) const { return models.forLayer(d.layer).gaussian; }
 };
 
 struct Stats {
     unsigned draws{}, triangles{}, total{}, activeLights{}, overflow{}, uploadBytes{};
-    float gpuMs{}, geometryMiB{}, textureMiB{};
+    float gpuMs{}, geometryMiB{}, textureMiB{}, splatMiB{}, targetMiB{}, allocationMiB{};
+    std::array<float,5> passes{};
+    unsigned splats{}, splatDraws{}, cacheHits{}, coverage{};
+    bool giAvailable{}, giValid{};
+    double conversionMs{}, uploadMs{};
 };
 
 // Vulkan clip space: -w <= x,y <= w and 0 <= z <= w. Test the most

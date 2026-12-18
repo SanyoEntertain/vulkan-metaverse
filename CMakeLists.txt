@@ -19,13 +19,14 @@ target_include_directories(viewer_ui SYSTEM PUBLIC ${imgui_SOURCE_DIR} ${imgui_S
 target_link_libraries(viewer_ui PUBLIC SDL3::SDL3 Vulkan::Vulkan)
 
 set(shader_dir "${CMAKE_CURRENT_BINARY_DIR}/shaders")
-foreach(shader IN ITEMS scene.vert scene.frag shadow.vert shadow.frag fullscreen.vert resolve.frag post.frag bloom.frag)
+foreach(shader IN ITEMS scene.vert scene.frag shadow.vert shadow.frag fullscreen.vert resolve.frag post.frag bloom.frag
+                        splat.vert splat.frag splat-depth.frag splat-blend.frag normalize.frag ssgi.frag)
     add_custom_command(
         OUTPUT "${shader_dir}/${shader}.spv"
         COMMAND "${CMAKE_COMMAND}" -E make_directory "${shader_dir}"
         COMMAND Vulkan::glslc --target-env=vulkan1.4
                 "${CMAKE_CURRENT_SOURCE_DIR}/shaders/${shader}" -o "${shader_dir}/${shader}.spv"
-        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/${shader}" "${CMAKE_CURRENT_SOURCE_DIR}/shaders/frame.glsl"
+        DEPENDS shaders/${shader} shaders/frame.glsl shaders/pbr.glsl shaders/surface.glsl shaders/probes.glsl
         VERBATIM)
     list(APPEND shader_outputs "${shader_dir}/${shader}.spv")
 endforeach()
@@ -35,7 +36,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 find_package(Threads REQUIRED)
 add_library(bc7enc STATIC third_party/bc7enc/bc7enc.cpp)
 add_library(viewer_scene STATIC src/scene.cpp src/texture.cpp src/third_party.cpp src/lights.cpp
-                                src/texture_cache.cpp src/vertices.cpp)
+                                src/texture_cache.cpp src/vertices.cpp src/surface.cpp src/probes.cpp)
 target_link_libraries(viewer_scene PRIVATE Threads::Threads bc7enc)
 target_compile_features(viewer_scene PUBLIC cxx_std_20)
 target_include_directories(viewer_scene PUBLIC src)
@@ -53,6 +54,9 @@ endif()
 
 include(CTest)
 if(BUILD_TESTING)
+    add_executable(surface_tests tests/surface_tests.cpp)
+    target_link_libraries(surface_tests PRIVATE viewer_scene)
+    add_test(NAME surface_and_probes COMMAND surface_tests "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures")
     add_executable(scene_tests tests/scene_tests.cpp)
     target_link_libraries(scene_tests PRIVATE viewer_scene)
     add_test(NAME scene_and_camera COMMAND scene_tests "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures")

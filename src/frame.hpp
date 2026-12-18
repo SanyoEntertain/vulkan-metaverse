@@ -9,7 +9,8 @@ struct Frame {
     Vec4 eye, viewRight, viewUp, viewForward, sun, sunColor, sky, ground, postParams, projection;
     Mat4 skyProjection[5];
     Vec4 lampInfo{}, lamps[maxLamps]{}, lampColor, horizon;
-    Vec4 screen{};
+    Vec4 screen{}, gi{};
+    Mat4 previous{};
     Frame(const Camera& camera, float aspect, const Bounds& bounds, const RenderSettings& s, bool gamma) {
         const auto& l = s.light;
         const float az = l.azimuth * std::numbers::pi_v<float>/180;
@@ -34,7 +35,7 @@ struct Frame {
         projection = {p.at(2,2), p.at(2,3), gamma ? 1.f : 0.f, s.skyOcclusion ? 1.f : 0.f};
         horizon = v4(l.horizon, l.moon ? 1.f : 0.f);
         lampColor = v4(lampTint(l.lampKelvin), lampNear);
-        if (!s.lamps.empty() && !s.visible.empty() && s.visible.front()) {
+        if (!s.lamps.empty() && s.models.forLayer(0).shown) {
             const size_t count = std::min(s.lamps.size(), std::size(lamps));
             lampInfo = {l.lamps > 0 ? float(count) : 0.f,l.lamps,0,0};
             for (size_t i = 0; i < count; ++i) lamps[i] = v4(s.lamps[i],lampRange);
@@ -43,7 +44,7 @@ struct Frame {
         for (int i = 0; i < 5; ++i) skyProjection[i] = sunMatrix(bounds, normalized(directions[i]));
     }
 };
-static_assert(sizeof(Frame) == 1056);
+static_assert(sizeof(Frame) == 1136);
 
 // Split-sum lighting for an axisymmetric procedural sky. RG stores the filtered
 // weights of sky and zenith vs reflection elevation; BA integrates the two

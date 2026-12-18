@@ -2,9 +2,11 @@
 
 [목차](../README.md) · [렌더링 구조](architecture.md) · [조명 UI](../ui.md)
 
+기본 경로 외에 선택적으로 [베이크 Probe·로컬 반사·SSGI](../plans/01-gi.md)를 지원한다. 세 기능 모두 기본값은 끔이다.
+
 ## 일반 glTF 광원
 
-`KHR_lights_punctual`의 점·스폿·방향광을 읽고 광원과 메시의 레이어 가시성을 함께 적용한다. [LightGrid](architecture.md#프레임-흐름)는 방향광과 범위가 없는 광원을 전역 목록에 놓는다. 일반 glTF 광원에는 개별 그림자를 생성하지 않는다.
+`KHR_lights_punctual`의 점·스폿·방향광을 읽고 광원과 메시에 같은 모델 그룹의 가시성을 적용한다. [LightGrid](architecture.md#프레임-흐름)는 방향광과 범위가 없는 광원을 전역 목록에 놓는다. 일반 glTF 광원에는 개별 그림자를 생성하지 않는다.
 
 ## Sponza 프리셋
 

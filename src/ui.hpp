@@ -4,7 +4,6 @@
 
 struct Panel {
     bool open{true}, performance{};
-    int camera{-1};
-    void render(RenderSettings& settings, const Stats& stats, const std::vector<std::string>& layers,
-                const std::vector<SceneCamera>& cameras, bool& reframe);
+    int camera{-1}, focus{-1};
+    void render(RenderSettings& settings, const Stats& stats, const std::vector<SceneCamera>& cameras, bool& reframe);
 };

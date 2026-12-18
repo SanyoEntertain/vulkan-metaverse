@@ -9,6 +9,7 @@
 #include <fstream>
 #include <thread>
 #include <climits>
+#include <cctype>
 #include <cstdlib>
 #include <iostream>
 #include <map>
@@ -208,13 +209,12 @@ struct Loader {
         std::vector<uint8_t> storage;
         const auto bytes = imageBytes(*source.image,folder,storage);
         int width{}, height{};
-        uint64_t id{};
+        const auto id = texture.sourceKey = textureKey(bytes,role,cutoff);
         if (!cache.directory.empty()) {
             if (!stbi_info_from_memory(bytes.data(),int(bytes.size()),&width,&height,nullptr) || width<=0 || height<=0)
                 throw std::runtime_error("Cannot read texture dimensions");
             texture.width = uint32_t(width);
             texture.height = uint32_t(height);
-            id = textureKey(bytes,role,cutoff);
             // Build once at source size, regardless of the runtime sampler or resolution.
             if (cache.cook) texture.useMips = true;
             if (readCooked(cache.directory,id,texture,cache.cook ? UINT32_MAX : maxSize,cutoff>0)) return;
@@ -460,6 +460,78 @@ Scene loadImpl(const std::filesystem::path& path, bool cutout, uint32_t maxSize,
 }
 
 } // namespace
+
+ModelRegistry registerModels(const Scene& scene, std::span<const SceneLayer> addons, ModelTag base) {
+    if (scene.layerNames.size()!=addons.size()+1) throw std::runtime_error("Layer metadata mismatch");
+    ModelRegistry result;
+    std::map<std::string,size_t> ids;
+    for (size_t layer=0;layer<scene.layerNames.size();++layer) {
+        auto tag=layer ? addons[layer-1].tag : base;
+        if (tag.id.empty()) {
+            tag.label=scene.layerNames[layer];
+            tag.id="asset-"+tag.label;
+            for (auto& c:tag.id) if (!std::isalnum(static_cast<unsigned char>(c)) && c!='_') c='-';
+        }
+        if (tag.id=="all" || tag.id=="tests" || tag.id=="environment" ||
+            tag.id.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_")!=std::string::npos ||
+            tag.label.empty() || tag.label.find_first_of("\t\r\n")!=std::string::npos)
+            throw std::runtime_error("Invalid or reserved group ID/label: "+tag.id);
+        auto [it,inserted]=ids.try_emplace(tag.id,result.groups.size());
+        if (inserted) result.groups.push_back({tag});
+        auto& group=result.groups[it->second];
+        if (group.tag.environment!=tag.environment || group.tag.label!=tag.label)
+            throw std::runtime_error("Conflicting definitions for group "+tag.id);
+        ++group.count;
+        result.instances.push_back({it->second});
+    }
+    for (const auto& d:scene.draws) {
+        auto& instance=result.instances.at(d.layer);
+        ++result.groups[instance.group].draws;
+        addTransformedBounds(instance.bounds,scene.primitives[d.primitive].bounds,d.world);
+    }
+    for (const auto& instance:result.instances) {
+        const auto& b=instance.bounds;
+        if (!finite(b.low)) continue; // Light-only layer.
+        auto& group=result.groups[instance.group];
+        group.bounds.add(b.low); group.bounds.add(b.high);
+        // Pick a repeatable central placement, not the union of every copy, for close-ups.
+        if (!finite(group.representative.low) || length(b.center())<length(group.representative.center()))
+            group.representative=b;
+        if (group.tag.environment) {
+            result.environmentBounds.add(b.low);
+            result.environmentBounds.add(b.high);
+        }
+    }
+    return result;
+}
+
+bool ModelRegistry::environmentVisible() const {
+    return std::ranges::all_of(groups,[](const auto& g){ return !g.tag.environment || g.shown; });
+}
+
+void ModelRegistry::solo(size_t index) {
+    const auto& selected=groups.at(index);
+    if (beforeSolo.empty()) for (const auto& g:groups) beforeSolo.push_back(g.shown);
+    for (size_t i=0;i<groups.size();++i)
+        if (groups[i].tag.environment==selected.tag.environment) groups[i].shown=i==index;
+}
+
+void ModelRegistry::restore() {
+    for (size_t i=0;i<beforeSolo.size();++i) groups[i].shown=beforeSolo[i];
+    beforeSolo.clear();
+}
+
+void ModelRegistry::reset() {
+    beforeSolo.clear();
+    for (auto& g:groups) { g.shown=true; g.gaussian=false; }
+}
+
+std::vector<size_t> ModelRegistry::sweepTargets() const {
+    std::vector<size_t> tests, environment;
+    for (size_t i=0;i<groups.size();++i) if (groups[i].draws)
+        (groups[i].tag.environment ? environment : tests).push_back(i);
+    return tests.empty() ? environment : tests;
+}
 
 Scene loadScene(const std::filesystem::path& path, bool cutout, uint32_t maxSize) {
     return loadImpl(path, cutout, maxSize);

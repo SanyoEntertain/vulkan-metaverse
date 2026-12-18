@@ -9,7 +9,7 @@ struct SDL_Window;
 class Renderer {
 public:
     struct NoBlockCompression {};
-    Renderer(SDL_Window* window, Scene scene);
+    Renderer(SDL_Window* window, Scene scene, const RenderSettings& settings);
     ~Renderer();
     Renderer(const Renderer&) = delete;
     Renderer& operator=(const Renderer&) = delete;

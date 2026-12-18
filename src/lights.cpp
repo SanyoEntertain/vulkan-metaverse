@@ -11,7 +11,7 @@ void LightGrid::build(Frame& f, const RenderSettings& s, std::span<const Light> 
         records.push_back({{l.position.x,l.position.y,l.position.z,l.directional ? -1.f : l.range},
                            {c.x,c.y,c.z,l.innerCos}, {l.direction.x,l.direction.y,l.direction.z,l.outerCos}});
     };
-    for (const auto& l : scene) if (s.visible[l.layer]) add(l);
+    for (const auto& l : scene) if (s.models.forLayer(l.layer).shown) add(l);
     // Values below -1 are outside the spot cosine domain. Encode the
     // fixture index there so sorting and clustering preserve the atlas slot.
     for (int i = 0; i < int(f.lampInfo.x); ++i) {
