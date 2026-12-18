@@ -1,4 +1,4 @@
-#include "scene.hpp"
+#include "assets.hpp"
 
 #include <cgltf.h>
 #include <stb_image.h>
@@ -6,12 +6,14 @@
 #include <algorithm>
 #include <atomic>
 #include <future>
+#include <fstream>
 #include <thread>
 #include <climits>
 #include <cstdlib>
 #include <iostream>
 #include <map>
 #include <memory>
+#include <numbers>
 #include <numeric>
 #include <set>
 #include <stdexcept>
@@ -36,6 +38,16 @@ void check(cgltf_result result, std::string_view action) {
     default: break;
     }
     throw std::runtime_error(std::string(action) + ": " + reason);
+}
+
+void addTransformedBounds(Bounds& bounds, const Bounds& local, const Mat4& world) {
+    for (int i = 0; i < 8; ++i) {
+        const Vec3 corner{i & 1 ? local.high.x : local.low.x, i & 2 ? local.high.y : local.low.y,
+                          i & 4 ? local.high.z : local.low.z};
+        const Vec3 point = transformPoint(world, corner);
+        if (!finite(point)) throw std::runtime_error("Non-finite world-space bounds");
+        bounds.add(point);
+    }
 }
 
 const cgltf_accessor* attribute(const cgltf_primitive& primitive, cgltf_attribute_type type, int set = 0) {
@@ -121,11 +133,12 @@ Texture::Wrap wrap(cgltf_wrap_mode mode) {
     return Texture::Wrap::repeat;
 }
 
-stbi_uc* loadImage(const cgltf_image& image, const std::filesystem::path& folder, int& width, int& height) {
+std::span<const uint8_t> imageBytes(const cgltf_image& image, const std::filesystem::path& folder,
+                                    std::vector<uint8_t>& storage) {
     if (image.buffer_view) {
         const auto* bytes = cgltf_buffer_view_data(image.buffer_view);
         if (!bytes || image.buffer_view->size > INT_MAX) throw std::runtime_error("Invalid image buffer view");
-        return stbi_load_from_memory(bytes, static_cast<int>(image.buffer_view->size), &width, &height, nullptr, 4);
+        return {bytes,image.buffer_view->size};
     }
     if (!image.uri) throw std::runtime_error("Texture image has no data");
     const std::string_view uri(image.uri);
@@ -141,13 +154,20 @@ stbi_uc* loadImage(const cgltf_image& image, const std::filesystem::path& folder
         const cgltf_options options{};
         check(cgltf_load_buffer_base64(&options, size, encoded.data(), &bytes), "Decode texture data URI");
         const std::unique_ptr<void, decltype(&std::free)> owned(bytes, std::free);
-        return stbi_load_from_memory(static_cast<const stbi_uc*>(bytes), static_cast<int>(size), &width, &height, nullptr, 4);
+        storage.assign(static_cast<const uint8_t*>(bytes),static_cast<const uint8_t*>(bytes)+size);
+        return storage;
     }
     if (uri.starts_with('/') || uri.find(':') != uri.npos) throw std::runtime_error("Expected a relative texture URI");
     std::string file(uri);
     file.resize(cgltf_decode_uri(file.data()));
     if (file.starts_with('/') || file.find('\0') != file.npos) throw std::runtime_error("Invalid texture path");
-    return stbi_load((folder / file).c_str(), &width, &height, nullptr, 4);
+    std::ifstream input(folder/file,std::ios::binary|std::ios::ate);
+    const auto bytes = input.tellg();
+    if (bytes <= 0 || bytes > INT_MAX) throw std::runtime_error("Missing or invalid texture: "+file);
+    storage.resize(size_t(bytes));
+    input.seekg(0);
+    if (!input.read(reinterpret_cast<char*>(storage.data()),bytes)) throw std::runtime_error("Cannot read texture: "+file);
+    return storage;
 }
 
 struct LoadedPrimitive {
@@ -158,6 +178,7 @@ struct LoadedPrimitive {
 struct Loader {
     const std::filesystem::path folder;
     const bool cutout;
+    const AssetCache& cache;
     Scene scene;
     using TextureKey = std::tuple<const cgltf_texture*, Texture::Role, float>;
     std::map<TextureKey, uint32_t> textures;
@@ -173,17 +194,6 @@ struct Loader {
         const auto& source = *sourcePtr;
         if (!source.image) throw std::runtime_error("Texture has no PNG/JPEG source (compressed textures are unsupported)");
         texture.role = role;
-        int width{}, height{};
-        std::unique_ptr<stbi_uc, decltype(&stbi_image_free)> pixels(
-            loadImage(*source.image, folder, width, height), stbi_image_free);
-        if (!pixels) {
-            const char* reason = stbi_failure_reason();
-            throw std::runtime_error(std::string("Cannot decode PNG/JPEG texture: ") + (reason ? reason : "unknown error"));
-        }
-        texture.width = static_cast<uint32_t>(width);
-        texture.height = static_cast<uint32_t>(height);
-        texture.rgba.assign(pixels.get(), pixels.get() + size_t(width) * size_t(height) * 4);
-        pixels.reset();
         if (const auto* sampler = source.sampler) {
             texture.useMips = sampler->min_filter != cgltf_filter_type_nearest && sampler->min_filter != cgltf_filter_type_linear;
             texture.linearMips = sampler->min_filter != cgltf_filter_type_nearest_mipmap_nearest &&
@@ -195,7 +205,32 @@ struct Loader {
                                 sampler->min_filter != cgltf_filter_type_nearest_mipmap_nearest &&
                                 sampler->min_filter != cgltf_filter_type_nearest_mipmap_linear;
         }
-        prepareTexture(texture, maxSize, cutoff);
+        std::vector<uint8_t> storage;
+        const auto bytes = imageBytes(*source.image,folder,storage);
+        int width{}, height{};
+        uint64_t id{};
+        if (!cache.directory.empty()) {
+            if (!stbi_info_from_memory(bytes.data(),int(bytes.size()),&width,&height,nullptr) || width<=0 || height<=0)
+                throw std::runtime_error("Cannot read texture dimensions");
+            texture.width = uint32_t(width);
+            texture.height = uint32_t(height);
+            id = textureKey(bytes,role,cutoff);
+            // Build once at source size, regardless of the runtime sampler or resolution.
+            if (cache.cook) texture.useMips = true;
+            if (readCooked(cache.directory,id,texture,cache.cook ? UINT32_MAX : maxSize,cutoff>0)) return;
+        }
+        std::unique_ptr<stbi_uc, decltype(&stbi_image_free)> pixels(
+            stbi_load_from_memory(bytes.data(),int(bytes.size()),&width,&height,nullptr,4), stbi_image_free);
+        if (!pixels) {
+            const char* reason = stbi_failure_reason();
+            throw std::runtime_error(std::string("Cannot decode PNG/JPEG texture: ") + (reason ? reason : "unknown error"));
+        }
+        texture.width = uint32_t(width);
+        texture.height = uint32_t(height);
+        texture.rgba.assign(pixels.get(),pixels.get()+size_t(width)*height*4);
+        pixels.reset();
+        prepareTexture(texture,cache.cook ? UINT32_MAX : maxSize,cutoff);
+        if (cache.cook) writeCooked(cache.directory,id,texture,cutoff>0);
     }
 
     void decodeTextures(uint32_t maxSize) {
@@ -209,7 +244,9 @@ struct Loader {
                 const size_t index = next++;
                 if (index >= jobs.size()) return;
                 const auto& [key, slot] = jobs[index];
-                decode(key, scene.textures[slot], maxSize);
+                auto& texture = scene.textures[slot];
+                decode(key,texture,maxSize);
+                if (cache.cook) texture = {}; // Do not retain all uncompressed 4K maps.
             }
         }));
         for (auto& worker : workers) worker.get();
@@ -285,7 +322,10 @@ struct Loader {
                 m.foliage = name == "LeafSpring" || name == "IvyLeaf";
                 m.fabric = name.starts_with("curtain_");
                 const auto* e = material->emissive_factor;
-                m.emission = {e[0], e[1], e[2]};
+                m.name = name;
+                const float strength = material->has_emissive_strength ? material->emissive_strength.emissive_strength : 1.f;
+                m.emission = Vec3{e[0], e[1], e[2]} * strength;
+                if (strength < 0 || !finite(m.emission)) throw std::runtime_error("Invalid glTF emission");
                 using Role = Texture::Role;
                 m.normal = bindMap(src, vertices, material->normal_texture, &Vertex::normalUV, Role::normal);
                 m.normalScale = material->normal_texture.scale;
@@ -345,6 +385,20 @@ struct Loader {
                 (!p.has_zfar || (p.zfar > p.znear && std::isfinite(p.zfar))))
                 scene.cameras.push_back({name, position, forward, p.yfov, p.znear, p.has_zfar ? p.zfar : 0.0f});
         }
+        if (const auto* l = node.light) {
+            Light light{transformPoint(world, {}), normalized({-world.data[8],-world.data[9],-world.data[10]}),
+                        {l->color[0],l->color[1],l->color[2]}, l->intensity, l->range};
+            light.directional = l->type == cgltf_light_type_directional;
+            if (l->type == cgltf_light_type_spot) {
+                light.innerCos = std::cos(l->spot_inner_cone_angle);
+                light.outerCos = std::cos(l->spot_outer_cone_angle);
+            }
+            if (!finite(light.position) || !finite(light.direction) || !finite(light.color) ||
+                !std::isfinite(light.intensity) || !std::isfinite(light.range) || light.range < 0 ||
+                light.intensity < 0 || l->type == cgltf_light_type_invalid)
+                throw std::runtime_error("Invalid punctual light");
+            scene.lights.push_back(light);
+        }
         // The Sponza preset can supply its own lighting at the disabled lamp markers.
         if (node.light && node.light->type == cgltf_light_type_point && node.light->intensity == 0 &&
             node.name && std::string_view(node.name).starts_with("lamp_light_")) {
@@ -356,21 +410,16 @@ struct Loader {
         const auto [it, inserted] = meshes.try_emplace(node.mesh);
         if (inserted) it->second = loadMesh(*node.mesh);
         const bool flip = mirrored(world);
+        const auto group = uint32_t(scene.draws.size());
         for (const auto& primitive : it->second) {
-            scene.draws.push_back({world, primitive.index, flip});
-            for (int i = 0; i < 8; ++i) {
-                const auto& b = primitive.bounds;
-                const Vec3 corner{i & 1 ? b.high.x : b.low.x, i & 2 ? b.high.y : b.low.y, i & 4 ? b.high.z : b.low.z};
-                const Vec3 point = transformPoint(world, corner);
-                if (!finite(point)) throw std::runtime_error("Non-finite world-space bounds");
-                scene.bounds.add(point);
-            }
+            scene.draws.push_back({world, primitive.index, flip, 0, group});
+            addTransformedBounds(scene.bounds, primitive.bounds, world);
         }
     }
 };
-} // namespace
 
-Scene loadScene(const std::filesystem::path& path, bool cutout, uint32_t maxSize) {
+Scene loadImpl(const std::filesystem::path& path, bool cutout, uint32_t maxSize,
+               bool addon = false, const AssetCache& cache = {}) {
     cgltf_data* parsed{};
     const cgltf_options options{};
     check(cgltf_parse_file(&options, path.c_str(), &parsed), "Parse " + path.string());
@@ -379,7 +428,8 @@ Scene loadScene(const std::filesystem::path& path, bool cutout, uint32_t maxSize
         throw std::runtime_error("Expected a glTF 2.0 asset");
     for (size_t i = 0; i < data->extensions_required_count; ++i) {
         const std::string_view ext(data->extensions_required[i]);
-        if (ext != "KHR_materials_unlit" && ext != "KHR_texture_transform")
+        if (ext != "KHR_materials_unlit" && ext != "KHR_texture_transform" && ext != "KHR_lights_punctual" &&
+            ext != "KHR_materials_emissive_strength")
             throw std::runtime_error("Unsupported required glTF extension: " + std::string(ext));
     }
     check(cgltf_validate(data.get()), "Validate glTF structure");
@@ -388,7 +438,7 @@ Scene loadScene(const std::filesystem::path& path, bool cutout, uint32_t maxSize
     const cgltf_scene* selected = data->scene ? data->scene : data->scenes_count ? &data->scenes[0] : nullptr;
     if (!selected) throw std::runtime_error("glTF contains no scenes");
 
-    Loader loader{path.parent_path(), cutout};
+    Loader loader{path.parent_path(),cutout,cache};
     loader.scene.textures.push_back({1, 1, {255, 255, 255, 255}});
     using Pending = std::pair<const cgltf_node*, Mat4>;
     std::vector<Pending> pending;
@@ -402,16 +452,78 @@ Scene loadScene(const std::filesystem::path& path, bool cutout, uint32_t maxSize
         loader.addNode(*node, world);
         for (size_t i = node->children_count; i > 0; --i) pending.emplace_back(node->children[i-1], world);
     }
-    if (loader.scene.draws.empty()) throw std::runtime_error("Selected glTF scene has no supported mesh primitives");
+    if (loader.scene.draws.empty() && (!addon || loader.scene.lights.empty()))
+        throw std::runtime_error("Selected glTF scene has no supported mesh primitives");
     loader.decodeTextures(maxSize);
     loader.scene.layerNames.push_back(path.stem().string());
     return std::move(loader.scene);
 }
 
+} // namespace
+
+Scene loadScene(const std::filesystem::path& path, bool cutout, uint32_t maxSize) {
+    return loadImpl(path, cutout, maxSize);
+}
+
+std::vector<Vec3> bindSponzaLamps(Scene& scene) {
+    // Markers are up to 15 cm from the bulb in the Intel asset. Associate a
+    // whole mesh instance, not every primitive sharing its metal material.
+    const auto count = std::min(maxLamps, scene.lampAnchors.size());
+    std::vector<Vec3> sources(scene.lampAnchors.begin(), scene.lampAnchors.begin()+count);
+    for (const auto& bulb : scene.draws) {
+        const auto& p = scene.primitives[bulb.primitive];
+        if (bulb.layer || p.material.name != "light_bulb") continue;
+        const auto center = transformPoint(bulb.world, p.bounds.center());
+        float closest = .25f;
+        size_t marker = count;
+        for (size_t i = 0; i < count; ++i) {
+            const float d = length(center-scene.lampAnchors[i]);
+            if (d >= closest) continue;
+            closest = d;
+            marker = i;
+        }
+        if (marker == count) continue;
+        sources[marker] = center;
+        for (size_t i=bulb.nodeGroup; i<scene.draws.size(); ++i) {
+            auto& part = scene.draws[i];
+            if (part.layer || part.nodeGroup != bulb.nodeGroup) break;
+            const auto& name = scene.primitives[part.primitive].material.name;
+            part.lampIndex = uint32_t(marker);
+            part.fixture = name == "light_bulb" ? Draw::Fixture::bulb :
+                           name == "lamp_glass_01" ? Draw::Fixture::glass : Draw::Fixture::housing;
+        }
+    }
+    return sources;
+}
+
 namespace {
+// A composed scene may refer to byte-identical images in different source
+// directories. Merge only verified cache hits with matching sampler states.
+void shareTextures(Scene& scene) {
+    using Key = std::tuple<uint64_t,Texture::Wrap,Texture::Wrap,bool,bool,bool,bool>;
+    std::map<Key,uint32_t> seen;
+    std::vector<uint32_t> remap;
+    std::vector<Texture> unique;
+    for (auto& t : scene.textures) {
+        uint32_t index = uint32_t(unique.size());
+        if (t.cacheKey) {
+            Key key{t.cacheKey,t.wrapU,t.wrapV,t.linearMin,t.linearMag,t.useMips,t.linearMips};
+            index = seen.try_emplace(key,index).first->second;
+        }
+        if (index == unique.size()) unique.push_back(std::move(t));
+        remap.push_back(index);
+    }
+    for (auto& p : scene.primitives) {
+        auto& m = p.material;
+        for (auto* slot : {&m.texture,&m.normal,&m.metalRough,&m.emissive,&m.occlusion}) *slot = remap[*slot];
+    }
+    scene.textures = std::move(unique);
+}
+
 struct LayerGeometry {
     std::vector<Draw> draws;
     Bounds bounds;
+    std::vector<Light> lights;
 };
 
 LayerGeometry appendGeometry(Scene& destination, Scene source) {
@@ -439,27 +551,55 @@ LayerGeometry appendGeometry(Scene& destination, Scene source) {
         destination.primitives.push_back(primitive);
     }
     for (auto& draw : source.draws) draw.primitive += primitiveBase;
-    return {std::move(source.draws), source.bounds};
+    return {std::move(source.draws), source.bounds, std::move(source.lights)};
 }
 
-void placeLayer(Scene& destination, const LayerGeometry& layer, Vec3 offset) {
-    const Vec3 low = layer.bounds.low + offset, high = layer.bounds.high + offset;
-    if (!finite(low) || !finite(high)) throw std::runtime_error("Non-finite translated bounds");
+void placeLayer(Scene& destination, const LayerGeometry& layer, const SceneLayer& placement) {
+    if (!finite(placement.offset) || !std::isfinite(placement.yawDegrees) ||
+        !std::isfinite(placement.scale) || placement.scale <= 0)
+        throw std::runtime_error("Expected a finite add-on transform with positive scale");
+    if (placement.groundAnchor && layer.draws.empty())
+        throw std::runtime_error("Ground-anchored add-ons need mesh bounds; use --addon-at for lights alone");
+
+    const float angle = std::remainder(placement.yawDegrees, 360.0f) * (std::numbers::pi_v<float> / 180.0f);
+    const float c = std::cos(angle), s = std::sin(angle);
+    const auto rotate = [&](Vec3 v) { return Vec3{c*v.x + s*v.z, v.y, -s*v.x + c*v.z}; };
+    Mat4 transform = Mat4::identity();
+    transform.at(0, 0) = transform.at(2, 2) = c * placement.scale;
+    transform.at(0, 2) = s * placement.scale;
+    transform.at(2, 0) = -transform.at(0, 2);
+    transform.at(1, 1) = placement.scale;
+    Vec3 translation = placement.offset;
+    if (placement.groundAnchor) {
+        const auto center = layer.bounds.center();
+        translation = translation - transformPoint(transform, {center.x, layer.bounds.low.y, center.z});
+    }
+    if (!finite(translation)) throw std::runtime_error("Non-finite add-on translation");
+    transform.at(0, 3) = translation.x;
+    transform.at(1, 3) = translation.y;
+    transform.at(2, 3) = translation.z;
+    const auto layerIndex = uint32_t(destination.layerNames.size()-1);
+    for (auto light : layer.lights) {
+        light.position = transformPoint(transform, light.position);
+        light.direction = rotate(light.direction); // Photometric intensity and range remain in world units.
+        if (!finite(light.position)) throw std::runtime_error("Non-finite transformed light");
+        light.layer = layerIndex;
+        destination.lights.push_back(light);
+    }
     for (auto draw : layer.draws) {
-        draw.world.data[12] += offset.x;
-        draw.world.data[13] += offset.y;
-        draw.world.data[14] += offset.z;
-        draw.layer = uint32_t(destination.layerNames.size()-1);
+        draw.world = transform * draw.world;
+        // Positive uniform scale and a rotation do not change the original winding.
+        draw.layer = layerIndex;
+        addTransformedBounds(destination.bounds, destination.primitives[draw.primitive].bounds, draw.world);
         destination.draws.push_back(draw);
     }
-    destination.bounds.add(low);
-    destination.bounds.add(high);
 }
 } // namespace
 
-Scene loadComposition(const std::filesystem::path& base, std::span<const SceneLayer> addons, uint32_t maxSize) {
-    auto scene = loadScene(base, false, maxSize);
-    if (addons.empty()) return scene;
+Scene loadComposition(const std::filesystem::path& base, std::span<const SceneLayer> addons, uint32_t maxSize,
+                      const AssetCache& cache) {
+    if (!maxSize || (cache.cook && cache.directory.empty())) throw std::runtime_error("Invalid asset settings");
+    auto scene = loadImpl(base, false, maxSize, false, cache);
     // Rendering options are part of the key: normal and cutout versions of
     // the same asset may contain different primitives.
     using Key = std::pair<std::filesystem::path, bool>;
@@ -467,16 +607,17 @@ Scene loadComposition(const std::filesystem::path& base, std::span<const SceneLa
         return {std::filesystem::absolute(path).lexically_normal(), cutout};
     };
     std::map<Key, LayerGeometry> loaded;
-    loaded.emplace(key(base, false), LayerGeometry{scene.draws, scene.bounds});
+    loaded.emplace(key(base, false), LayerGeometry{scene.draws, scene.bounds, scene.lights});
     for (const auto& addon : addons) {
         try {
             const auto [it, fresh] = loaded.try_emplace(key(addon.path, addon.cutout));
-            if (fresh) it->second = appendGeometry(scene, loadScene(addon.path, addon.cutout, maxSize));
+            if (fresh) it->second = appendGeometry(scene, loadImpl(addon.path, addon.cutout, maxSize, true, cache));
             scene.layerNames.push_back(addon.path.stem().string());
-            placeLayer(scene, it->second, addon.offset);
+            placeLayer(scene, it->second, addon);
         } catch (const std::exception& error) {
             throw std::runtime_error("Add-on " + addon.path.string() + ": " + error.what());
         }
     }
+    if (!cache.directory.empty() && !cache.cook) shareTextures(scene);
     return scene;
 }

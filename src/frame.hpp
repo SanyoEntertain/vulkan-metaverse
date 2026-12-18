@@ -6,9 +6,10 @@
 // CPU counterparts of shaders/frame.glsl. All UBO fields are vec4 or mat4.
 struct Frame {
     Mat4 viewProjection, lightProjection;
-    Vec4 eye, viewRight, viewUp, viewForward, sun, sunColor, sky, ground, effects, projection;
+    Vec4 eye, viewRight, viewUp, viewForward, sun, sunColor, sky, ground, postParams, projection;
     Mat4 skyProjection[5];
-    Vec4 lampInfo{}, lamps[24]{};
+    Vec4 lampInfo{}, lamps[maxLamps]{}, lampColor, horizon;
+    Vec4 screen{};
     Frame(const Camera& camera, float aspect, const Bounds& bounds, const RenderSettings& s, bool gamma) {
         const auto& l = s.light;
         const float az = l.azimuth * std::numbers::pi_v<float>/180;
@@ -29,18 +30,20 @@ struct Frame {
         sunColor = v4(l.sunColor, s.shadows ? 1.f : 0.f);
         sky = v4(l.skyColor, l.sky);
         ground = v4(l.bounce, s.ibl ? 1.f : 0.f);
-        effects = {s.aoRadius, s.ao ? s.aoStrength : 0.f, s.bloom ? s.bloomStrength : 0.f, s.fxaa ? 1.f : 0.f};
+        postParams = {s.aoRadius, s.ao ? s.aoStrength : 0.f, s.bloom ? s.bloomStrength : 0.f, s.fxaa ? 1.f : 0.f};
         projection = {p.at(2,2), p.at(2,3), gamma ? 1.f : 0.f, s.skyOcclusion ? 1.f : 0.f};
-        if (l.lamps > 0) {
+        horizon = v4(l.horizon, l.moon ? 1.f : 0.f);
+        lampColor = v4(lampTint(l.lampKelvin), lampNear);
+        if (!s.lamps.empty() && !s.visible.empty() && s.visible.front()) {
             const size_t count = std::min(s.lamps.size(), std::size(lamps));
-            lampInfo = {float(count),l.lamps,0,0};
-            for (size_t i = 0; i < count; ++i) lamps[i] = v4(s.lamps[i],1);
+            lampInfo = {l.lamps > 0 ? float(count) : 0.f,l.lamps,0,0};
+            for (size_t i = 0; i < count; ++i) lamps[i] = v4(s.lamps[i],lampRange);
         }
         constexpr Vec3 directions[] = {{.001f,1,0},{1.25f,1,0},{-1.25f,1,0},{0,1,1.25f},{0,1,-1.25f}};
         for (int i = 0; i < 5; ++i) skyProjection[i] = sunMatrix(bounds, normalized(directions[i]));
     }
 };
-static_assert(sizeof(Frame) == 1008);
+static_assert(sizeof(Frame) == 1056);
 
 // Split-sum lighting for an axisymmetric procedural sky. RG stores the filtered
 // weights of sky and zenith vs reflection elevation; BA integrates the two

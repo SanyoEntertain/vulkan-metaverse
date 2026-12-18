@@ -20,12 +20,18 @@ constexpr std::string_view usage =
     "Usage: gltf_viewer <scene.gltf|scene.glb> [options]\n"
     "  --addon FILE           Add a scene at its original coordinates (repeatable).\n"
     "  --addon-at X Y Z FILE  Add a scene with a world-space translation.\n"
+    "  --addon-place X Y Z YAW SCALE FILE\n"
+    "                         Place the asset's bounds bottom center at X Y Z.\n"
+    "                         YAW is in degrees about +Y; SCALE is positive and uniform.\n"
     "  --cutout               Render BLEND materials in the preceding add-on as masks.\n"
     "  --camera NAME          Start at a perspective camera in the base scene.\n"
     "  --speed UNITS          Set normal camera speed in world units per second.\n"
     "  --frames N             Exit after N presented frames.\n"
     "  --sponza-lamps         Use the base scene's named Sponza lamp markers.\n"
     "  --texture-size N       Maximum texture dimension (default: 2048).\n"
+    "  --cook-assets DIR      Build full-resolution KTX2 texture cache, then exit.\n"
+    "  --asset-cache DIR      Read cooked textures, falling back to source images.\n"
+    "  --no-asset-cache       Ignore a cache supplied by a launch script.\n"
     "  --preset NAME          Daylight, Sunset or Night. F1 panel; F3 stats.\n"
     "  --size WIDTHxHEIGHT    Requested window size (default: 1280x720).\n"
     "  --benchmark            Run a repeatable camera sweep (default: 180 frames).\n"
@@ -35,6 +41,7 @@ constexpr std::string_view usage =
 
 struct Options {
     std::filesystem::path path;
+    AssetCache cache;
     std::vector<SceneLayer> addons;
     std::string_view camera;
     float speed{};
@@ -67,6 +74,10 @@ Options parseArgs(int argc, char** argv) {
         if (flags && arg == "--") { flags = false; continue; }
         if (flags && arg == "--benchmark") options.benchmark = true;
         else if (flags && arg == "--sponza-lamps") options.sponzaLamps = true;
+        else if (flags && (arg == "--asset-cache" || arg == "--cook-assets")) {
+            options.cache = {take(),arg == "--cook-assets"};
+            if (options.cache.directory.empty()) throw std::runtime_error("Expected a cache directory");
+        } else if (flags && arg == "--no-asset-cache") options.cache = {};
         else if (flags && arg == "--capture") options.capture = take();
         else if (flags && arg == "--size") {
             const auto size = take();
@@ -91,14 +102,21 @@ Options parseArgs(int argc, char** argv) {
             const auto [end, error] = std::from_chars(count.data(), count.data() + count.size(), options.frameLimit);
             if (error != std::errc{} || end != count.data() + count.size() || options.frameLimit == 0)
                 throw std::runtime_error("--frames expects a positive integer");
-        } else if (flags && (arg == "--addon" || arg == "--addon-at")) {
-            Vec3 offset{};
-            if (arg == "--addon-at") offset = {parseFloat(take(), arg), parseFloat(take(), arg), parseFloat(take(), arg)};
-            const auto path = take();
-            if (path.empty()) throw std::runtime_error("Add-on path must not be empty");
-            options.addons.push_back({path, offset});
+        } else if (flags && (arg == "--addon" || arg == "--addon-at" || arg == "--addon-place")) {
+            SceneLayer layer;
+            if (arg != "--addon")
+                layer.offset = {parseFloat(take(), arg), parseFloat(take(), arg), parseFloat(take(), arg)};
+            if (arg == "--addon-place") {
+                layer.yawDegrees = parseFloat(take(), arg);
+                layer.scale = parseFloat(take(), arg);
+                layer.groundAnchor = true;
+                if (layer.scale <= 0) throw std::runtime_error("--addon-place expects a positive scale");
+            }
+            layer.path = take();
+            if (layer.path.empty()) throw std::runtime_error("Add-on path must not be empty");
+            options.addons.push_back(std::move(layer));
         } else if (flags && arg == "--cutout") {
-            if (options.addons.empty()) throw std::runtime_error("--cutout must follow --addon or --addon-at");
+            if (options.addons.empty()) throw std::runtime_error("--cutout must follow an add-on option");
             options.addons.back().cutout = true;
         } else if (flags && arg == "--camera") {
             options.camera = take();
@@ -132,15 +150,24 @@ void captureMouse(SDL_Window* window, bool enabled) {
 }
 
 void run(const Options& options) {
-    auto scene = loadComposition(options.path, options.addons, options.maxSize);
+    const auto start = std::chrono::steady_clock::now();
+    auto scene = loadComposition(options.path, options.addons, options.maxSize, options.cache);
+    const auto elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count();
+    if (options.cache.cook) {
+        std::cout << "Prepared " << scene.textures.size()-1 << " KTX2 texture slots in " << options.cache.directory
+                  << " (" << elapsed << " s)\n";
+        return;
+    }
+    const auto cached = std::ranges::count_if(scene.textures,[](const Texture& t) { return t.cacheKey != 0; });
+    std::cout << "CPU scene load " << elapsed << " s, KTX2 " << cached << '/' << scene.textures.size()-1 << '\n';
+    RenderSettings settings;
     const Bounds bounds = scene.bounds;
     Panel panel;
     panel.open = !options.benchmark && options.capture.empty();
-    RenderSettings settings;
     settings.preset = options.preset;
     settings.light = presets[options.preset];
     settings.visible.resize(scene.layerNames.size(), 1);
-    if (options.sponzaLamps) settings.lamps = std::move(scene.lampAnchors);
+    if (options.sponzaLamps) settings.lamps = bindSponzaLamps(scene);
     if (!options.camera.empty()) {
         const auto it = std::ranges::find(scene.cameras, options.camera, &SceneCamera::name);
         if (it == scene.cameras.end()) {
@@ -216,7 +243,7 @@ void run(const Options& options) {
             }
         }
         const auto now = Clock::now();
-        const float seconds = std::min(0.05f, std::chrono::duration<float>(now - last).count());
+        const float seconds = std::min(.05f, std::chrono::duration<float>(now-last).count());
         last = now;
         if (!renderer.prepare()) { SDL_Delay(16); continue; }
         panel.render(settings, renderer.stats(), layers, cameras, reframe);
@@ -258,7 +285,8 @@ void run(const Options& options) {
                     std::cout << "; GPU median " << gpuTimes[gpuTimes.size()/2] << " ms, p99 "
                               << gpuTimes[gpuTimes.size()*99/100] << " ms";
                 }
-                std::cout << "; " << renderer.stats().draws << " draws, " << renderer.stats().triangles << " triangles\n";
+                std::cout << "; " << renderer.stats().draws << " draws, " << renderer.stats().triangles << " triangles, "
+                          << renderer.stats().activeLights << " lights, " << renderer.stats().overflow << " overflow\n";
             }
         }
         if (finalFrame) return;
@@ -268,9 +296,14 @@ void run(const Options& options) {
 
 int main(int argc, char** argv) {
     try {
-        const auto options = parseArgs(argc, argv);
+        auto options = parseArgs(argc, argv);
         if (options.help) { std::cout << usage; return 0; }
-        run(options);
+        try { run(options); }
+        catch (const Renderer::NoBlockCompression&) {
+            std::cerr << "BC textures unavailable; reloading original images.\n";
+            options.cache = {};
+            run(options);
+        }
     } catch (const std::exception& error) {
         std::cerr << "Error: " << error.what() << '\n';
         return 1;

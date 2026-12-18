@@ -8,6 +8,7 @@ layout(binding=5) uniform sampler2D occlusionMap;
 layout(binding=6) uniform sampler2D shadowMap;
 layout(binding=7) uniform sampler2D skyLut;
 layout(binding=8) uniform sampler2D skyDepth;
+layout(binding=9) uniform sampler2D lampDepth;
 
 layout(location=0) in vec3 world;
 layout(location=1) in vec3 normal;
@@ -33,6 +34,7 @@ vec3 surfaceNormal(vec3 n) {
     }
     t = safeUnit(t-n*dot(n,t),vec3(0));
     vec3 map = texture(normalMap,st).xyz*2-1;
+    if ((draw.flags & 65536u) != 0u) map.z = sqrt(max(0.,1.-dot(map.xy,map.xy))); // BC5
     map.xy *= draw.emission.w;
     return safeUnit(mat3(t,cross(n,t)*handed,n)*map,n);
 }
@@ -79,6 +81,89 @@ vec3 skylight(vec3 n) {
 }
 float pow5(float x) { return x*x*x*x*x; }
 
+struct Light { vec4 centerRange, energyInner, directionOuter; };
+layout(binding=10,std430) readonly buffer LightGrid { Light lights[16384]; uint refs[]; };
+
+// Match lampMatrix(). Clamp the PCF footprint to this face, never a neighbor.
+float lampVisibility(int index, vec3 ray, float farPlane) {
+    vec3 a = abs(ray);
+    float z = max(a.x,max(a.y,a.z));
+    float nearPlane = frame.lampColor.w;
+    if (frame.sunColor.w == 0 || z <= nearPlane) return 1.;
+    int face;
+    vec2 p;
+    if (a.x == z) {
+        face = ray.x > 0 ? 0 : 1;
+        p = vec2(-sign(ray.x)*ray.z,-ray.y);
+    } else if (a.y == z) {
+        face = ray.y > 0 ? 2 : 3;
+        p = vec2(ray.x,sign(ray.y)*ray.z);
+    } else {
+        face = ray.z > 0 ? 4 : 5;
+        p = vec2(sign(ray.z)*ray.x,-ray.y);
+    }
+    int id = 6*index+face;
+    int tile = textureSize(lampDepth,0).x/12;
+    ivec2 origin = ivec2(id%12,id/12)*tile;
+    vec2 texel = (.5*p/z+.5)*tile-.5;
+    float depth = (1.-nearPlane/(z-.003))*farPlane/(farPlane-nearPlane);
+    vec2 uv = (origin+clamp(texel,vec2(0),vec2(tile-1.001))+.5)/vec2(textureSize(lampDepth,0));
+    vec4 lit = step(vec4(depth),textureGather(lampDepth,uv,0));
+    vec2 f = fract(clamp(texel,vec2(0),vec2(tile-1.001)));
+    return mix(mix(lit.w,lit.z,f.x),mix(lit.x,lit.y,f.x),f.y);
+}
+
+vec3 brdf(vec3 n, vec3 v, vec3 l, vec3 diffuse, vec3 f0, float a2, float nv, float nl) {
+    vec3 h = safeUnit(v+l,n);
+    vec3 F = f0+(1-f0)*pow5(1-clamp(dot(v,h),0,1));
+    float nh = clamp(dot(n,h),0,1), d = nh*nh*(a2-1)+1;
+    // Height-correlated Smith visibility includes 1/(4 NoL NoV).
+    float G = .5/max(nl*sqrt(nv*nv*(1-a2)+a2)+nv*sqrt(nl*nl*(1-a2)+a2),1e-5);
+    return nl*((1-F)*diffuse/PI + F*G*a2/(PI*d*d));
+}
+
+vec3 punctual(vec3 n, vec3 v, vec3 diffuse, vec3 f0, float a2, float nv) {
+    uint start = 0, count = 0, globals = uint(frame.lampInfo.z);
+    if (frame.lampInfo.w > 0) {
+        uvec2 tile = uvec2(gl_FragCoord.xy/frame.screen.xy*vec2(48,27));
+        uint slice = uint(clamp(dot(world-frame.eye.xyz,frame.viewForward.xyz)*1.6,0.,47.));
+        uint cell = (slice*27+tile.y)*48+tile.x;
+        start = refs[cell];
+        count = refs[cell+1]-start;
+    }
+    vec3 sum = vec3(0);
+    for (uint i=0; i<globals+count; ++i) {
+        uint id = i < globals ? i : refs[start+i-globals];
+        vec4 center = lights[id].centerRange;
+        float r = center.w;
+        vec3 delta = center.xyz-world;
+        float d2 = max(dot(delta,delta),1e-6);
+        if (r>0 && d2>=r*r) continue;
+        vec4 axis = lights[id].directionOuter, energy = lights[id].energyInner;
+        vec3 l = r<0 ? -axis.xyz : delta*inversesqrt(d2);
+        float nl = dot(n,l);
+        if (nl<=0) continue;
+        float q = r>0 ? d2/(r*r) : 0;
+        float att = r<0 ? 1 : (1-q*q)/d2;
+        if (axis.w > -1) {
+            float cone = clamp((dot(-l,axis.xyz)-axis.w)/max(energy.w-axis.w,1e-6),0.,1.);
+            att *= cone*cone;
+        }
+        float width = a2;
+        if (axis.w < -1) {
+            int index = int(-axis.w-2);
+            // The diffuser is shaded from within below, not by its own point proxy.
+            if ((draw.flags & 192u) != 0u && index == int((draw.flags >> 8) & 255u)) continue;
+            float ratio = d2/(d2+.015);
+            float cap = mix(.065,1.,smoothstep(-.88,.05,l.y));
+            att *= ratio*(1.-q*q)*cap*lampVisibility(index,-delta,r);
+            width = min(1.,a2+.25*(1.-ratio));
+        }
+        sum += energy.rgb*att*brdf(n,v,l,diffuse,f0,width,nv,nl);
+    }
+    return min(sum,vec3(60000));
+}
+
 void main() {
     vec4 albedo = texture(baseMap,uv)*draw.baseColor*color;
     if (albedo.a < draw.factors.w) discard;
@@ -90,30 +175,27 @@ void main() {
     float metal = mr.x, rough = clamp(mr.y,.06,1);
     vec3 emission = texture(emissionMap,emissionOcclusionUV.xy).rgb * draw.emission.rgb;
     float ao = mix(1,texture(occlusionMap,emissionOcclusionUV.zw).r,draw.factors.z);
-    vec3 v = safeUnit(frame.eye.xyz-world,n), l = frame.sun.xyz, h = safeUnit(l+v,n);
-    float nl = max(dot(n,l),0), nv = max(dot(n,v),.0001), nh = max(dot(n,h),0);
+    vec3 v = safeUnit(frame.eye.xyz-world,n), l = frame.sun.xyz;
+    float nl = max(dot(n,l),0), nv = clamp(dot(n,v),.0001,1.);
+    if ((draw.flags & 192u) != 0u) {
+        vec3 radiance = frame.lampColor.rgb*frame.lampInfo.y;
+        if ((draw.flags & 64u) != 0u) {
+            // Opaque frosted diffuser approximation: broaden the bulb's hot spot
+            // across the panel and retain the reflected environment at grazing angles.
+            vec3 delta = frame.lamps[(draw.flags >> 8) & 255u].xyz-world;
+            float transmission = .96*(1.-pow5(1.-nv));
+            emission = radiance*transmission*(.09+.024/(.012+dot(delta,delta)));
+        } else emission = radiance*4.;
+    }
     vec3 f0 = mix(vec3(.04),base,metal);
-    vec3 F = f0 + (1-f0)*pow5(1-clamp(dot(v,h),0,1));
     float a = rough*rough, a2 = a*a;
-    float d = nh*nh*(a2-1)+1;
-    float D = a2/(PI*d*d);
-    // Height-correlated Smith visibility includes the 1/(4 NoL NoV) denominator.
-    float G = .5/max(nl*sqrt(nv*nv*(1-a2)+a2)+nv*sqrt(nl*nl*(1-a2)+a2),1e-5);
     vec3 diffuse = base*(1-metal);
     float shadow = visibility();
-    vec3 sun = ((1-F)*diffuse/PI + D*G*F)*nl;
+    vec3 sun = brdf(n,v,l,diffuse,f0,a2,nv,nl);
     if ((draw.flags & 16u) != 0u) sun += .34*base*max(0,-dot(n,l))/PI;
     if ((draw.flags & 32u) != 0u) sun += .22*sqrt(base)*pow5(1-nv)*nl;
     sun *= frame.sunColor.rgb*frame.sun.w*shadow;
-    // Small, unshadowed fill lights at the Sponza preset's zero-intensity markers.
-    float lamps = 0;
-    for (int i = 0; i < int(frame.lampInfo.x); ++i) {
-        vec3 delta = frame.lamps[i].xyz-world;
-        float d2 = max(dot(delta,delta),.04);
-        float falloff = max(1.-d2*d2/625.,0.);
-        lamps += max(dot(delta,n),0.)*inversesqrt(d2)*falloff/d2;
-    }
-    sun += lamps*frame.lampInfo.y*vec3(1,.46,.14)*diffuse/PI;
+    if (frame.lampInfo.z+frame.lampInfo.w>0) sun += punctual(n,v,diffuse,f0,a2,nv);
     vec2 dfg = texture(skyLut,vec2(nv,(rough*62.+.5)/64.)).ba;
     vec3 sky = environment(n.y,63.) * diffuse * (1-f0);
     sky += environment(reflect(-v,n).y,rough*62.) * (f0*dfg.x+dfg.y);

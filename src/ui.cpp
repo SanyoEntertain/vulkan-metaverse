@@ -31,9 +31,12 @@ void Panel::render(RenderSettings& s, const Stats& stats, const std::vector<std:
             if (ImGui::CollapsingHeader("Sun and sky", ImGuiTreeNodeFlags_DefaultOpen)) {
                 ImGui::SliderFloat("Azimuth", &s.light.azimuth, -180, 180, "%.0f deg");
                 ImGui::SliderFloat("Elevation", &s.light.elevation, 1, 89, "%.0f deg", ImGuiSliderFlags_AlwaysClamp);
-                ImGui::SliderFloat("Sun", &s.light.power, 0, 16);
+                ImGui::SliderFloat(s.light.moon ? "Moon" : "Sun", &s.light.power, 0, s.light.moon ? 2.f : 16.f);
                 ImGui::SliderFloat("Sky", &s.light.sky, 0, 3);
-                if (!s.lamps.empty()) ImGui::SliderFloat("Lamps", &s.light.lamps, 0, 15);
+                if (!s.lamps.empty()) {
+                    ImGui::SliderFloat("Lamps", &s.light.lamps, 0, 15, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+                    ImGui::SliderFloat("Lamp tint", &s.light.lampKelvin, 2000, 4000, "%.0f K", ImGuiSliderFlags_AlwaysClamp);
+                }
                 float tint[] = {s.light.sunColor.x, s.light.sunColor.y, s.light.sunColor.z};
                 if (ImGui::ColorEdit3("Tint", tint, ImGuiColorEditFlags_NoInputs)) s.light.sunColor = {tint[0], tint[1], tint[2]};
                 ImGui::SameLine(); ImGui::Checkbox("Shadows", &s.shadows);
@@ -73,6 +76,8 @@ void Panel::render(RenderSettings& s, const Stats& stats, const std::vector<std:
             if (stats.gpuMs > 0) ImGui::Text("GPU %.2f ms", stats.gpuMs);
             ImGui::Text("%u / %u draws   %.2f M tris", stats.draws, stats.total, stats.triangles/1.e6f);
             ImGui::Text("Mesh %.0f MiB   Maps %.0f MiB", stats.geometryMiB, stats.textureMiB);
+            ImGui::Text("Lights %u   Overflow %u",stats.activeLights,stats.overflow);
+            ImGui::Text("Light upload %.2f MiB", stats.uploadBytes/1048576.f);
         }
         ImGui::End();
     }

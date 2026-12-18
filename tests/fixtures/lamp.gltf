@@ -1,0 +1,21 @@
+{
+  "asset":{"version":"2.0"},
+  "extensionsUsed":["KHR_lights_punctual","KHR_materials_emissive_strength"],
+  "extensionsRequired":["KHR_materials_emissive_strength"],
+  "extensions":{"KHR_lights_punctual":{"lights":[{"type":"point","intensity":0}]}},
+  "scenes":[{"nodes":[0]}],
+  "nodes":[
+    {"translation":[0,2,-3],"children":[1,2,3]},
+    {"mesh":0},
+    {"mesh":0,"translation":[5,0,0]},
+    {"name":"lamp_light_test","translation":[0.5,0.4,0],"extensions":{"KHR_lights_punctual":{"light":0}}}
+  ],
+  "meshes":[{"primitives":[{"attributes":{"POSITION":0},"material":0},{"attributes":{"POSITION":0},"material":1}]}],
+  "accessors":[{"bufferView":0,"componentType":5126,"type":"VEC3","count":3,"min":[0,0,0],"max":[1,1,0]}],
+  "bufferViews":[{"buffer":0,"byteLength":36}],
+  "buffers":[{"byteLength":36,"uri":"data:application/octet-stream;base64,AAAAAAAAAAAAAAAAAACAPwAAAAAAAAAAAAAAAAAAgD8AAAAA"}],
+  "materials":[
+    {"name":"lamp_glass_01","doubleSided":true},
+    {"name":"light_bulb","emissiveFactor":[1,0.5,0.25],"extensions":{"KHR_materials_emissive_strength":{"emissiveStrength":8}}}
+  ]
+}

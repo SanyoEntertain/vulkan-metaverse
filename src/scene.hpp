@@ -26,6 +26,9 @@ struct Texture {
     enum class Role { color, normal, data } role{Role::color};
     bool useMips{true}, linearMips{true};
     std::vector<std::vector<uint8_t>> mips; // Additional levels, excluding rgba.
+    // For BC textures, rgba and mips contain complete 16-byte 4x4 blocks.
+    enum class Encoding { rgba8, bc5, bc7 } encoding{Encoding::rgba8};
+    uint64_t cacheKey{}; // Nonzero only when a cooked asset was verified.
 };
 
 struct Material {
@@ -37,6 +40,7 @@ struct Material {
     uint32_t normal{}, metalRough{}, emissive{}, occlusion{};
     Vec3 emission{};
     float metallic{1}, roughness{1}, normalScale{1}, occlusionStrength{1};
+    std::string name;
 };
 
 struct Primitive {
@@ -51,12 +55,23 @@ struct Draw {
     uint32_t primitive{};
     bool mirrored{};
     uint32_t layer{};
+    uint32_t nodeGroup{}; // First draw of the same mesh instance, local to its layer.
+    enum class Fixture { none, housing, glass, bulb } fixture{};
+    uint32_t lampIndex{};
 };
 
 struct SceneCamera {
     std::string name;
     Vec3 position, forward;
     float fovY{}, nearPlane{}, farPlane{}; // Zero farPlane means an infinite projection.
+};
+
+struct Light {
+    Vec3 position, direction, color;
+    float intensity{}, range{}; // cd (lux for directional); zero range means unbounded.
+    float innerCos{}, outerCos{-1};
+    bool directional{};
+    uint32_t layer{};
 };
 
 struct Scene {
@@ -66,17 +81,29 @@ struct Scene {
     std::vector<Primitive> primitives;
     std::vector<Draw> draws;
     std::vector<SceneCamera> cameras;
+    std::vector<Light> lights;
     std::vector<std::string> layerNames;
     std::vector<Vec3> lampAnchors; // Optional named markers from the base scene, not authored intensities.
     Bounds bounds;
 };
 
+// Opt-in, per-instance overrides; never modify shared glTF materials.
+inline constexpr size_t maxLamps = 24;
+std::vector<Vec3> bindSponzaLamps(Scene& scene);
+
 struct SceneLayer {
     std::filesystem::path path;
     Vec3 offset;
     bool cutout{}; // Treat BLEND primitives in this asset as an alpha mask.
+    float yawDegrees{}, scale{1};
+    bool groundAnchor{}; // Place the source bounds' bottom center at offset instead of its origin.
 };
 
 void prepareTexture(Texture& texture, uint32_t maxSize, float cutoff = -1);
 Scene loadScene(const std::filesystem::path& path, bool cutout = false, uint32_t maxSize = 2048);
-Scene loadComposition(const std::filesystem::path& base, std::span<const SceneLayer> addons, uint32_t maxSize = 2048);
+struct AssetCache {
+    std::filesystem::path directory;
+    bool cook{}; // Headless conversion only. Runtime never writes to disk.
+};
+Scene loadComposition(const std::filesystem::path& base, std::span<const SceneLayer> addons, uint32_t maxSize = 2048,
+                      const AssetCache& cache = {});

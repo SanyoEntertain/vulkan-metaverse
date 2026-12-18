@@ -71,6 +71,32 @@ void testComposition(const std::filesystem::path& fixtures) {
            "Repeated layers share geometry but have independent visibility");
 }
 
+void testPlacement(const std::filesystem::path& fixtures) {
+    const auto base = fixtures / "sparse-scene.gltf";
+    const auto lights = fixtures / "lights.gltf";
+    const SceneLayer layers[] = {{base, {30,5,20}, false, 90, 2, true},
+                                 {lights, {10,2,3}, false, 90, 2, true}};
+    const auto scene = loadComposition(base, layers);
+    const auto& draw = scene.draws.at(3);
+    expect(draw.primitive == scene.draws.front().primitive && scene.draws.at(4).mirrored,
+           "Placement should share the source geometry and keep winding");
+    expect(near(transformPoint(draw.world, {}), {31,9,16}) &&
+           near(transformPoint(draw.world, {1,0,0}), {31,9,14}), "Ground pivot, yaw and uniform scale");
+    expect(near(scene.bounds.low, {6,1,-3}) && near(scene.bounds.high, {35,17,26}), "Placed draws update scene bounds");
+    const auto& marker = scene.lights.at(0);
+    expect(marker.layer == 2 && near(marker.position, {12,8,5}) && near(marker.direction, {-1,0,0}) &&
+           marker.range == 2 && marker.intensity == 4, "Light follows placement without scaling photometric parameters");
+
+    bool invalidScale{};
+    try {
+        const SceneLayer bad[] = {{base, {}, false, 0, 0, true}};
+        (void)loadComposition(base, bad);
+    } catch (const std::runtime_error& error) {
+        invalidScale = std::string_view(error.what()).find("positive scale") != std::string_view::npos;
+    }
+    expect(invalidScale, "Reject zero scale even for non-CLI callers");
+}
+
 void testPbr(const std::filesystem::path& fixtures) {
     const auto path = fixtures / "pbr.gltf";
     const auto scene = loadScene(path);
@@ -143,6 +169,7 @@ int main(int argc, char** argv) {
         expect(argc == 2, "Provide the fixtures directory");
         testScene(argv[1]);
         testComposition(argv[1]);
+        testPlacement(argv[1]);
         testCamera();
         testPbr(argv[1]);
         testRendering();

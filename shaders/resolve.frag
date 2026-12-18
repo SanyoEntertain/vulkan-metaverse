@@ -17,9 +17,17 @@ vec3 position(vec2 st) {
 vec3 skyColor() {
     vec3 r = ray(uv);
     vec3 dir = normalize(frame.viewForward.xyz + r.x*frame.viewRight.xyz + r.y*frame.viewUp.xyz);
-    float mu = max(dot(dir,frame.sun.xyz),0);
-    vec3 sky = mix(horizon(),frame.sky.rgb,sqrt(max(dir.y,0)))*frame.sky.w;
-    return sky + frame.sunColor.rgb*frame.sun.w*(.13*pow(mu,32.)+5*smoothstep(.99992,.99999,mu));
+    float mu = clamp(dot(dir,frame.sun.xyz),0.,1.);
+    float height = sqrt(max(dir.y,0));
+    vec3 sky = mix(horizon(),frame.sky.rgb,height)*frame.sky.w;
+    vec3 source = frame.sunColor.rgb*frame.sun.w;
+    if (frame.horizon.w > 0.) {
+        // A small lunar disk with a faint aureole, no daytime solar glare.
+        return sky + source*(.032*pow(mu,160.)+3.*smoothstep(.999965,.999995,mu));
+    }
+    float dusk = 1.-smoothstep(.12,.65,frame.sun.y);
+    sky += source*dusk*(1.-height)*.3*pow(mu,5.);
+    return sky + source*(.09*pow(mu,32.)+5*smoothstep(.99992,.99999,mu));
 }
 
 // Ground-truth AO approximation: find both horizons of each view-aligned
@@ -35,7 +43,7 @@ float gtao(vec3 p) {
     vec3 view = -normalize(p);
     vec3 normal = safeUnit(cross(abs(left.z)<abs(right.z)?left:right, abs(top.z)<abs(bottom.z)?top:bottom),view);
     if (dot(normal,view)<0) normal = -normal;
-    float radius = max(.001,frame.effects.x);
+    float radius = max(.001,frame.postParams.x);
     float pixels = clamp(radius/(-2*frame.viewUp.w*px.y*p.z),3.,90.);
     float total = 0;
     const int slices = 3;
@@ -64,14 +72,14 @@ float gtao(vec3 p) {
         }
         total += length(projected)*slice;
     }
-    return clamp(1.-frame.effects.y*(1.-total/slices),0.,1.);
+    return clamp(1.-frame.postParams.y*(1.-total/slices),0.,1.);
 }
 
 void main() {
     vec4 direct = texture(directMap,uv);
     vec3 indirect = texture(indirectMap,uv).rgb;
     bool background = texture(depthMap,uv).r >= 1.;
-    float ao = (!background && frame.effects.y > 0) ? gtao(position(uv)) : 1.;
+    float ao = (!background && frame.postParams.y > 0) ? gtao(position(uv)) : 1.;
     vec3 hdr = direct.rgb + ao*indirect;
     if (background && (channel()==0 || channel()==10)) hdr += (1-direct.a)*skyColor();
     if (channel()==7) hdr = vec3(background ? 0 : 1./(1.+position(uv).z*.15));

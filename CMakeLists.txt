@@ -19,7 +19,7 @@ target_include_directories(viewer_ui SYSTEM PUBLIC ${imgui_SOURCE_DIR} ${imgui_S
 target_link_libraries(viewer_ui PUBLIC SDL3::SDL3 Vulkan::Vulkan)
 
 set(shader_dir "${CMAKE_CURRENT_BINARY_DIR}/shaders")
-foreach(shader IN ITEMS scene.vert scene.frag shadow.vert shadow.frag fullscreen.vert resolve.frag post.frag)
+foreach(shader IN ITEMS scene.vert scene.frag shadow.vert shadow.frag fullscreen.vert resolve.frag post.frag bloom.frag)
     add_custom_command(
         OUTPUT "${shader_dir}/${shader}.spv"
         COMMAND "${CMAKE_COMMAND}" -E make_directory "${shader_dir}"
@@ -33,8 +33,10 @@ add_custom_target(viewer_shaders DEPENDS ${shader_outputs})
 
 set(CMAKE_CXX_EXTENSIONS OFF)
 find_package(Threads REQUIRED)
-add_library(viewer_scene STATIC src/scene.cpp src/texture.cpp src/third_party.cpp)
-target_link_libraries(viewer_scene PRIVATE Threads::Threads)
+add_library(bc7enc STATIC third_party/bc7enc/bc7enc.cpp)
+add_library(viewer_scene STATIC src/scene.cpp src/texture.cpp src/third_party.cpp src/lights.cpp
+                                src/texture_cache.cpp src/vertices.cpp)
+target_link_libraries(viewer_scene PRIVATE Threads::Threads bc7enc)
 target_compile_features(viewer_scene PUBLIC cxx_std_20)
 target_include_directories(viewer_scene PUBLIC src)
 target_include_directories(viewer_scene SYSTEM PRIVATE third_party)
@@ -54,4 +56,10 @@ if(BUILD_TESTING)
     add_executable(scene_tests tests/scene_tests.cpp)
     target_link_libraries(scene_tests PRIVATE viewer_scene)
     add_test(NAME scene_and_camera COMMAND scene_tests "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures")
+    add_executable(asset_tests tests/asset_tests.cpp)
+    target_link_libraries(asset_tests PRIVATE viewer_scene)
+    add_test(NAME assets COMMAND asset_tests "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures")
+    add_executable(lighting_tests tests/lighting_tests.cpp)
+    target_link_libraries(lighting_tests PRIVATE viewer_scene)
+    add_test(NAME lighting COMMAND lighting_tests "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/lamp.gltf")
 endif()
