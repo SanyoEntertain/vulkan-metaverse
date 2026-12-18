@@ -1,0 +1,13 @@
+id,instances,status,pixels,splats,submitted_draws,expected_draws,attempts
+brass,10,ok,1068,130240,30,30,1
+camera,10,ok,538,373110,50,50,1
+crate,10,ok,2143,231980,10,10,1
+cart,6,ok,1097,251850,6,6,1
+statue,6,ok,1169,170466,6,6,1
+bermuda,10,ok,75,393890,210,210,1
+island-tree,6,ok,2273,6464028,18,18,1
+television,6,ok,1092,29826,6,6,1
+chair,6,ok,1104,46896,6,6,1
+cliff,6,ok,1062,1164642,6,6,1
+cake,10,ok,1046,175810,10,10,1
+medium-grass,10,ok,84,135050,50,50,1
