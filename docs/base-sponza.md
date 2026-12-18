@@ -1,47 +1,35 @@
-# 기본 Sponza — 구현과 검증 기록
+# 기본 Sponza — 실행과 검증 기록
 
-[목차](README.md) · [로드맵](roadmap.md) · [조작법](../README.md) · [성능 예산](performance.md)
+[목차](README.md) · [스트레스 프리셋](sponza-stress.md) · [성능 측정](performance.md)
 
-**범위:** Phase 0~5. 건물·커튼·아이비·사이프러스 두 그루를 사용했다. 촛불·Flood·Explosion은 로드하지 않는다. 아래는 설계 후보가 아니라 실제 구현한 경로다.
+## 씬 구성과 실행
 
-## 화면을 만드는 순서
+`samples/sponza_samples/` 아래에 Intel 원본 `main_sponza`, `pkg_a_curtains`, `pkg_b_ivy`, `pkg_c_trees`를 각 폴더에 푼다. glTF의 상대 경로를 유지하고 재배포·출판 시 각 패키지의 `credits_license.txt`를 확인한다. [기본 스크립트](../scripts/view-sponza.sh)는 건물·커튼·아이비·사이프러스 두 그루를 합성한다.
 
-1. [로더](../src/scene.cpp)가 재질별 UV·Tangent·PBR 맵·경계를 읽고, [텍스처 처리기](../src/texture.cpp)가 최대 6개 작업으로 디코딩한다. 기본 2048 제한, 선형광 축소, 노멀 재정규화, 마스크 면적 보정과 밉 체인을 적용한다. 지원 시 이방성 필터링은 최대 8×다.
-2. [렌더러](../src/renderer.cpp)는 정적 씬 전체에 맞춘 4096² 태양 그림자와 5방향 하늘 차폐용 깊이 아틀라스를 캐시한다. 태양 방향이 바뀌면 태양 맵만, 레이어가 바뀌면 둘 다 다시 그린다. 카메라 이동만으로는 갱신하지 않는다.
-3. 시야 밖 Draw를 제외하고 [GGX PBR](../shaders/scene.frag)로 직접광·발광과 환경광을 두 HDR 타깃에 분리한다. 절차적 하늘은 [사전 적분 표](../src/frame.hpp)로 확산광과 거칠기별 반사를 계산한다. 차폐된 회랑에는 약한 잔여광을 남긴다. 이는 다중 반사 GI가 아니다.
-4. `--sponza-lamps`는 건물의 밝기 0인 `lamp_light_*` 위치 22개를 사용한다. Daylight는 램프를 끄고 Sunset·Night는 따뜻한 무그림자 보조광을 켠다. 일반 glTF의 광원 데이터를 덮어쓰지 않는다.
-5. [깊이 기반 GTAO 근사](../shaders/resolve.frag)를 간접광에만 적용하고 [Bloom·ACES Fitted·FXAA](../shaders/post.frag) 이후 [패널](../src/ui.cpp)을 합성한다. `F1`에서 채널·프리셋·레이어를 비교하고 `F3`에서 GPU 시간, 제출량과 메시·맵 크기를 확인한다.
+저장소 루트에서 실행한다. `PhysCamera001`이 기본 지상 카메라이고 `PhysCamera002`는 상층 카메라다. 조명은 `Daylight`, `Sunset`, `Night`를 선택할 수 있다.
 
-## 재현
+```sh
+cmake -S . -B build-release -DCMAKE_BUILD_TYPE=Release
+cmake --build build-release -j
+export GLTF_VIEWER="$PWD/build-release/gltf_viewer"
+./scripts/view-sponza.sh --camera PhysCamera002 --preset Daylight
+```
 
-[빌드 방법](../README.md)대로 Release 빌드를 준비한 뒤 저장소 루트에서 실행한다. `captures/`는 Git에 포함하지 않는다.
+### 텍스처 캐시 준비 (선택)
+
+```sh
+./scripts/view-sponza.sh --cook-assets samples/sponza_samples/cache/textures
+./scripts/view-sponza.sh --texture-size 4096
+```
+
+스크립트는 위 캐시 경로를 자동으로 읽는다. 기본 최대 변 길이는 2048이고, 캐시를 써도 원본은 필요하다. 원본 경로와 비교하려면 `--no-asset-cache`를 사용한다. [캐시 형식](rendering/materials.md) · [메모리 실측](performance.md)
+
+## 비교와 이전 검증 기록
 
 ```sh
 mkdir -p captures
-export GLTF_VIEWER="$PWD/build-release/gltf_viewer"
-for camera in PhysCamera001 PhysCamera002; do
-  ./scripts/view-sponza.sh --camera "$camera" --preset Daylight --benchmark \
-    --size 1920x1080 --capture "captures/$camera.bmp"
-done
+./scripts/view-sponza.sh --camera PhysCamera001 --preset Daylight --benchmark \
+  --size 1920x1080 --capture captures/PhysCamera001.bmp
 ```
 
-`--benchmark`는 시작 시선에서 좌우로 회전하고 앞쪽으로 최대 0.5 이동한 뒤 원위치로 돌아온다. 180프레임 중 최초 15프레임과 캡처가 있는 마지막 프레임을 제외한 164개를 집계한다. 기준 버전은 첫 커밋 `0df1f2d`에 동일한 경로·캡처만 추가한 `2d73dc8`이다. 기준 버전 재현 시 그 커밋의 실행 스크립트와 기본 1280×720을 사용한다.
-
-## Release 측정 결과
-
-RTX 4060 8 GB · Vulkan 1.4.357 · SDL 3.4.20 · GCC 16.2 · FIFO. 수치는 한 번의 동일 경로 실행 기록이며 프레임 시간에는 화면 표시 대기가 포함된다. 약 16.67ms는 60 Hz 표시 주기에 해당하며 GPU의 최대 처리량이 아니다.
-
-| 해상도 / 설정 | 지상 001 중앙값 / p99 (ms) | 상층 002 중앙값 / p99 (ms) |
-|---|---:|---:|
-| 720p 기준 렌더러 | 16.67 / 17.32 | 16.66 / 17.32 |
-| 720p Daylight | 16.66 / 17.22 | 16.66 / 17.42 |
-| 720p Sunset | 16.66 / 17.26 | 16.67 / 17.37 |
-| 720p Night | 16.68 / 17.57 | 16.66 / 18.15 |
-| 1080p Daylight | 16.67 / 17.28 | 16.68 / 17.62 |
-| 1080p Daylight GPU 타임스탬프 | 7.59 / 9.05 | 7.41 / 8.86 |
-
-- 720p Daylight에서 `nvidia-smi` 장치 전체 사용량의 실행 전 대비 최고 증가량은 약 2.84 GiB(기준 약 2.47 GiB)였다. 다른 프로세스에 영향을 받는 근사다. 실제 업로드한 메시·텍스처 데이터는 각각 887.74 MiB와 1856.02 MiB다.
-- 458개 Draw 중 지상 305개, 상층 333개를 마지막 메인 패스에 제출했다. 나무 두 그루는 같은 메시와 텍스처를 공유한다.
-- Debug/Release CTest, 작은 glTF 세 개와 Sponza의 Vulkan 동기화 검증을 통과했다. 별도 로컬 점검에서 패널 클릭 시 상대 마우스 모드 비활성, 1280×720 → 1024×640 → 1280×720 리사이즈, 채널 전환 및 레이어·조명 복원 후 동일 프레임을 확인했다.
-
-**남은 한계:** 텍스처 압축 대신 2K 제한을 사용한다. 정적 그림자는 단일 맵이며, 깊이 기반 차폐는 베이크된 프로브를 대체하는 근사다. 서로 교차하는 반투명 표면은 정렬 오차가 생길 수 있다. CSM·베이크 GI·TAA·볼류메트릭 안개는 후속 후보로 남긴다.
+같은 조건으로 `PhysCamera002`도 비교한다. Phase 0–5의 원래 검증과 720p·1080p 프레임 시간 표는 **`64d79fe:docs/base-sponza.md`**에 있다. 당시 기준 렌더러는 `2d73dc8`이며, 해당 값은 램프 그림자·다단계 Bloom·정점 패킹·텍스처 전처리 개선 이전 기록이다. 현재 설정의 수치로 인용하지 않는다.
